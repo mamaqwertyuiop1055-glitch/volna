@@ -63,8 +63,6 @@ String nameOf(String p) => p.split('/').last.replaceFirst(RegExp(r'\.[^.]+$'), '
 String fmtTime(int sec) => '${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')}';
 final _uuidRe = RegExp(r'^[0-9a-fA-F_\-]{12,}$');
 
-/* ---------- метаданные и ID3 ---------- */
-
 class TrackMeta {
   final String title, artist, album;
   final int duration;
@@ -196,6 +194,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   int playIndex = 0;
   bool waveActive = false;
   bool shuffle = false, repeat = false;
+  int _failStreak = 0;
 
   String query = '';
   String net = '';
@@ -208,6 +207,22 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   Future<void> saving = Future.value();
   final subs = <StreamSubscription>[];
   final artCache = <String, ImageProvider?>{};
+
+  static const _piped = [
+    'pipedapi.kavin.rocks',
+    'pipedapi.adminforge.de',
+    'api.piped.ytdesu.fun',
+    'pipedapi.reallyaweso.me',
+    'pipedapi.drgns.space',
+  ];
+
+  static const _inv = [
+    'inv.nadeko.net',
+    'yewtu.be',
+    'invidious.nerdvpn.de',
+    'invidious.privacyredirect.com',
+    'iv.melmac.space',
+  ];
 
   File get state => File('${dir.path}/state.json');
   File get ytCacheFile => File('${dir.path}/yt_cache.json');
@@ -302,7 +317,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   void say(String t) {
     if (mounted) {
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(t), duration: const Duration(seconds: 2)));
+          .showSnackBar(SnackBar(content: Text(t), duration: const Duration(seconds: 3)));
     }
   }
 
@@ -378,41 +393,152 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     );
   }
 
-  /* ---------- YouTube ---------- */
+  Future<dynamic> _httpJson(String host, String path) async {
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final req = await c.getUrl(Uri.https(host, path));
+      req.headers.set('User-Agent', 'Mozilla/5.0');
+      final res = await req.close();
+      if (res.statusCode != 200) throw Exception('http ${res.statusCode}');
+      final body = await res.transform(utf8.decoder).join();
+      return jsonDecode(body);
+    } finally {
+      c.close();
+    }
+  }
 
   Future<List<YtTrack>> ytSearch(String query, {int limit = 15}) async {
-    final results = await yt.search.search(query);
     final out = <YtTrack>[];
-    for (final v in results) {
-      final dur = v.duration;
-      if (dur == null || dur.inSeconds < 30 || dur.inSeconds > 900) continue;
-      final t = YtTrack(
-        v.id.value,
-        v.title,
-        v.author,
-        '${v.thumbnails.highResUrl}',
-        dur.inSeconds,
-      );
-      out.add(t);
-      ytCache[v.id.value] = t;
-      if (out.length >= limit) break;
+    final seen = <String>{};
+
+    try {
+      final results = await yt.search.search(query);
+      for (final v in results) {
+        final dur = v.duration;
+        if (dur == null || dur.inSeconds < 30 || dur.inSeconds > 900) continue;
+        if (!seen.add(v.id.value)) continue;
+        final t = YtTrack(
+          v.id.value,
+          v.title,
+          v.author,
+          '${v.thumbnails.highResUrl}',
+          dur.inSeconds,
+        );
+        out.add(t);
+        ytCache[v.id.value] = t;
+        if (out.length >= limit) break;
+      }
+    } catch (_) {}
+
+    if (out.length < limit) {
+      for (final host in _piped) {
+        try {
+          final j = await _httpJson(
+              host, '/search?q=${Uri.encodeQueryComponent(query)}&filter=music_songs');
+          final items = (j['items'] as List?) ?? [];
+          for (final it in items) {
+            final url = '${it['url']}';
+            final id = url.contains('v=') ? url.split('v=').last.split('&').first : '';
+            final secs = int.tryParse('${it['duration'] ?? 0}') ?? 0;
+            if (id.isEmpty || secs < 30 || secs > 900 || !seen.add(id)) continue;
+            final t = YtTrack(
+              id,
+              '${it['title'] ?? ''}',
+              '${it['uploaderName'] ?? 'YouTube'}',
+              '${it['thumbnail'] ?? ''}',
+              secs,
+            );
+            out.add(t);
+            ytCache[id] = t;
+            if (out.length >= limit) break;
+          }
+          if (out.length >= limit) break;
+        } catch (_) {}
+      }
+    }
+
+    if (out.length < limit) {
+      for (final host in _inv) {
+        try {
+          final list =
+              await _httpJson(host, '/api/v1/search?q=${Uri.encodeQueryComponent(query)}&type=video');
+          if (list is! List) continue;
+          for (final it in list) {
+            final id = '${it['videoId'] ?? ''}';
+            final secs = int.tryParse('${it['lengthSeconds'] ?? 0}') ?? 0;
+            if (id.isEmpty || secs < 30 || secs > 900 || !seen.add(id)) continue;
+            final thumbs = it['videoThumbnails'] as List?;
+            final thumb = thumbs != null && thumbs.isNotEmpty
+                ? '${thumbs.first['url'] ?? ''}'
+                : 'https://i.ytimg.com/vi/$id/hqdefault.jpg';
+            final t = YtTrack(
+              id,
+              '${it['title'] ?? ''}',
+              '${it['author'] ?? 'YouTube'}',
+              thumb,
+              secs,
+            );
+            out.add(t);
+            ytCache[id] = t;
+            if (out.length >= limit) break;
+          }
+          if (out.length >= limit) break;
+        } catch (_) {}
+      }
     }
     return out;
   }
 
   Future<Uri> ytAudioUrl(String videoId) async {
-    final manifest = await yt.videos.streamsClient.getManifest(VideoId(videoId));
-    final mp4 = manifest.audioOnly.where((a) => a.container == StreamContainer.mp4).toList();
-    final pool = mp4.isNotEmpty ? mp4 : manifest.audioOnly.toList();
-    pool.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
-    return pool.first.url;
+    try {
+      final manifest = await yt.videos.streamsClient.getManifest(VideoId(videoId));
+      final mp4 = manifest.audioOnly.where((a) => a.container == StreamContainer.mp4).toList();
+      final pool = mp4.isNotEmpty ? mp4 : manifest.audioOnly.toList();
+      pool.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+      return pool.first.url;
+    } catch (_) {}
+
+    for (final host in _inv) {
+      try {
+        final j = await _httpJson(host, '/api/v1/videos/$videoId');
+        final formats = (j['adaptiveFormats'] as List?) ?? [];
+        for (final f in formats) {
+          final mime = '${f['type'] ?? ''}';
+          if (mime.contains('audio/mp4') || mime.contains('audio/mpeg')) {
+            return Uri.parse('https://$host/latest_version?id=$videoId&itag=${f['itag']}&local=true');
+          }
+        }
+        return Uri.parse('https://$host/latest_version?id=$videoId&itag=140&local=true');
+      } catch (_) {}
+    }
+
+    for (final host in _piped) {
+      try {
+        final j = await _httpJson(host, '/streams/$videoId');
+        final list = (j['audioStreams'] as List?) ?? [];
+        final urls = <Uri>[];
+        for (final s in list) {
+          final u = '${s['url'] ?? ''}';
+          final mime = '${s['mimeType'] ?? ''}';
+          if (u.startsWith('http') && (mime.contains('mp4') || mime.contains('m4a') || mime.contains('mpeg'))) {
+            urls.add(Uri.parse(u));
+          }
+        }
+        if (urls.isNotEmpty) return urls.first;
+        if (list.isNotEmpty) {
+          final u = '${list.first['url'] ?? ''}';
+          if (u.startsWith('http')) return Uri.parse(u);
+        }
+      } catch (_) {}
+    }
+    throw Exception('YouTube заблокирован');
   }
 
   Future<AudioSource> sourceFor(String id) async {
     if (isYt(id)) {
       final vid = id.substring(3);
       final t = ytCache[vid];
-      if (t == null) throw Exception('no meta');
+      if (t == null) throw Exception('нет данных трека');
       final url = await ytAudioUrl(vid);
       return AudioSource.uri(
         url,
@@ -439,8 +565,6 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     );
   }
 
-  /* ---------- очередь и воспроизведение ---------- */
-
   Future<void> playAt(int i) async {
     if (i < 0 || i >= playQueue.length) return;
     playIndex = i;
@@ -449,11 +573,15 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       final src = await sourceFor(id);
       await player.setAudioSource(src);
       player.play();
+      _failStreak = 0;
       _saveRecent(id);
       if (mounted) setState(() {});
     } catch (e) {
-      say('Не удалось открыть трек');
-      if (i + 1 < playQueue.length) playAt(i + 1);
+      _failStreak++;
+      if (_failStreak <= 2) say('Трек: $e');
+      if (i + 1 < playQueue.length && _failStreak < 4) {
+        playAt(i + 1);
+      }
     }
   }
 
@@ -461,13 +589,14 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     waveActive = false;
     playQueue = List<String>.from(ids);
     playIndex = index;
+    _failStreak = 0;
     try {
       final src = await sourceFor(ids[index]);
       await player.setAudioSource(src);
       if (start) player.play();
       _saveRecent(ids[index]);
     } catch (e) {
-      say('Не удалось открыть трек');
+      say('Трек: $e');
     }
     if (mounted) setState(() {});
   }
@@ -525,44 +654,46 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     save();
   }
 
-  /* ---------- волна ---------- */
-
   Future<void> startWave() async {
     waveActive = true;
-    final queries = moodQueries[currentMood] ?? ['popular music', 'top hits', 'music'];
-    final pool = <YtTrack>[];
     setState(() => busy = true);
-    try {
-      for (final q in queries) {
+
+    final localPool = songs
+        .where((p) =>
+            !hidden.contains(p) &&
+            !recent.contains(p) &&
+            (currentMood.isEmpty || mood[p] == currentMood) &&
+            tasteWeight(artistOf(p)) > 0)
+        .toList()
+      ..sort((a, b) => tasteWeight(artistOf(b)).compareTo(tasteWeight(artistOf(a))));
+
+    final pool = <YtTrack>[];
+    String? ytError;
+    final queries = moodQueries[currentMood] ?? ['popular music', 'top hits', 'music'];
+    for (final q in queries) {
+      try {
         final list = await ytSearch(q, limit: 12);
         pool.addAll(list);
+      } catch (e) {
+        ytError = '$e';
       }
-      final ytFiltered = _filterByMood(pool);
-
-      final localPool = songs
-          .where((p) =>
-              !hidden.contains(p) &&
-              !recent.contains(p) &&
-              (currentMood.isEmpty || mood[p] == currentMood) &&
-              tasteWeight(artistOf(p)) > 0)
-          .toList()
-        ..sort((a, b) => tasteWeight(artistOf(b)).compareTo(tasteWeight(artistOf(a))));
-
-      final ids = <String>[...localPool.take(8), ...ytFiltered.map((t) => ytId(t.id))];
-      final uniq = <String>[];
-      for (final x in ids) {
-        if (!uniq.contains(x)) uniq.add(x);
-      }
-      if (uniq.isEmpty) {
-        say('Ничего не нашли для настроения');
-        setState(() => busy = false);
-        return;
-      }
-      playQueue = uniq;
-      await playAt(0);
-    } catch (_) {
-      say('Ошибка поиска. Проверьте интернет');
     }
+
+    final ytFiltered = _filterByMood(pool);
+    final ids = <String>[...localPool.take(8), ...ytFiltered.map((t) => ytId(t.id))];
+    final uniq = <String>[];
+    for (final x in ids) {
+      if (!uniq.contains(x)) uniq.add(x);
+    }
+
+    if (uniq.isEmpty) {
+      say(ytError == null ? 'Ничего не нашли для настроения' : 'YouTube: $ytError');
+      if (mounted) setState(() => busy = false);
+      return;
+    }
+
+    playQueue = uniq;
+    await playAt(0);
     if (mounted) setState(() => busy = false);
   }
 
@@ -614,10 +745,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     final pool = <YtTrack>[];
     setState(() => busy = true);
     try {
-      final q1 = await ytSearch('$artist similar songs', limit: 12);
-      pool.addAll(q1);
-      final q2 = await ytSearch('$title $artist', limit: 8);
-      pool.addAll(q2);
+      pool.addAll(await ytSearch('$artist similar songs', limit: 12));
+      pool.addAll(await ytSearch('$title $artist', limit: 8));
       final local = songs
           .where((p) =>
               !hidden.contains(p) &&
@@ -658,8 +787,6 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     startWave();
   }
 
-  /* ---------- локальные файлы и скачивание ---------- */
-
   Future<void> add() async {
     final res = await FilePicker.platform.pickFiles(
         allowMultiple: true, type: FileType.custom, allowedExtensions: exts);
@@ -682,7 +809,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       final req = await c.getUrl(url);
       req.headers.set('User-Agent', 'Mozilla/5.0');
       final res = await req.close();
-      if (res.statusCode != 200) throw Exception('http');
+      if (res.statusCode != 200) throw Exception('http ${res.statusCode}');
       final safe = '${t.artist} - ${t.title} [${t.id}]'.replaceAll(RegExp(r'[/\\:*?"<>|]'), ' ');
       final path = '${dir.path}/$safe.m4a';
       final sink = File(path).openWrite();
@@ -701,8 +828,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       }
       await scan();
       say('Скачано офлайн');
-    } catch (_) {
-      say('Не удалось скачать');
+    } catch (e) {
+      say('Скачать: $e');
     }
   }
 
@@ -753,8 +880,6 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     searchYt();
   }
 
-  /* ---------- вкус ---------- */
-
   List<MapEntry<String, double>> tasteArtists() {
     final counts = <String, double>{};
     void addId(String id, double w) {
@@ -786,15 +911,14 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     return null;
   }
 
-  /* ---------- меню и экраны ---------- */
-
   void openQueue() => showModalBottomSheet(
       context: context,
       backgroundColor: pill,
       builder: (c) => ListView(children: [
             Padding(
                 padding: const EdgeInsets.all(16),
-                child: Text('Очередь', style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800))),
+                child: Text('Очередь',
+                    style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800))),
             for (var i = 0; i < playQueue.length; i++)
               ListTile(
                 leading: cover(playQueue[i], 44),
@@ -856,8 +980,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
           const SizedBox(width: 4),
         ],
         IconButton(
-            icon: Line('heart', fill: likes.contains(id)),
-            onPressed: () => toggleLike(id)),
+            icon: Line('heart', fill: likes.contains(id)), onPressed: () => toggleLike(id)),
         IconButton(
             icon: const Icon(Icons.more_vert_rounded, color: soft),
             onPressed: () => openTrackSheet(id)),
@@ -957,8 +1080,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       final list = await ytSearch(q, limit: 25);
       if (my != seq || !mounted) return;
       found = list;
-    } catch (_) {
-      if (my == seq && mounted) say('Поиск не удался');
+    } catch (e) {
+      if (my == seq && mounted) say('Поиск: $e');
     }
     if (mounted && my == seq) {
       setState(() {
@@ -967,8 +1090,6 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       });
     }
   }
-
-  /* ---------- страницы ---------- */
 
   List<Widget> get page {
     if (tab == 0) {
@@ -1013,7 +1134,10 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       ];
     }
     if (tab == 1) {
-      final list = songs.where((p) => norm(titleOf(p)).contains(norm(query)) || norm(artistOf(p)).contains(norm(query))).toList();
+      final list = songs
+          .where((p) =>
+              norm(titleOf(p)).contains(norm(query)) || norm(artistOf(p)).contains(norm(query)))
+          .toList();
       return [
         title('Мои песни'),
         field('Найти у себя', (v) => setState(() => query = v)),
@@ -1068,7 +1192,6 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                   })),
       ];
     }
-    // tab == 3 — Вкус
     final artists = tasteArtists();
     return [
       Padding(
@@ -1107,7 +1230,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                 ListTile(
                   dense: true,
                   leading: CustomPaint(size: const Size(24, 24), painter: HalftoneDot()),
-                  title: Text(e.key, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+                  title:
+                      Text(e.key, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
                   trailing: Text('${(e.value * 100).round()}%',
                       style: const TextStyle(color: Colors.white70, fontSize: 17)),
                 ),
@@ -1158,8 +1282,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
           const SizedBox(width: 14),
           Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            CustomPaint(
-                size: const Size(150, 44), painter: DotPercent('$pct%')),
+            CustomPaint(size: const Size(150, 44), painter: DotPercent('$pct%')),
             const SizedBox(height: 4),
             Text(artist, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
             Text('в оттенке $pct %', style: const TextStyle(color: soft, fontSize: 13)),
@@ -1243,8 +1366,6 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   }
 }
 
-/* ================== ПОЛНЫЙ ПЛЕЕР ================== */
-
 class PlayerPage extends StatefulWidget {
   final _HomeState home;
   const PlayerPage(this.home, {super.key});
@@ -1259,18 +1380,11 @@ class _PlayerPageState extends State<PlayerPage> {
   void initState() {
     super.initState();
     final p = widget.home.player;
-    subs.add(p.playingStream.listen((_) {
-      if (mounted) setState(() {});
-    }));
-    subs.add(p.sequenceStateStream.listen((_) {
-      if (mounted) setState(() {});
-    }));
-    subs.add(p.positionStream.listen((_) {
-      if (mounted) setState(() {});
-    }));
-    subs.add(p.durationStream.listen((_) {
-      if (mounted) setState(() {});
-    }));
+    for (final s in [p.playingStream, p.sequenceStateStream, p.positionStream, p.durationStream]) {
+      subs.add(s.listen((_) {
+        if (mounted) setState(() {});
+      }));
+    }
   }
 
   @override
@@ -1318,8 +1432,8 @@ class _PlayerPageState extends State<PlayerPage> {
                     image: art,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => Container(
-                        color: Color.lerp(Colors.black,
-                            HSLColor.fromAHSL(1, hue, .5, .3).toColor(), .6)))),
+                        color: Color.lerp(
+                            Colors.black, HSLColor.fromAHSL(1, hue, .5, .3).toColor(), .6)))),
           )
         else
           DecoratedBox(
@@ -1516,8 +1630,7 @@ class _PlayerPageState extends State<PlayerPage> {
                               style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
                           onPressed: () => home.say('Тексты песен скоро')),
                       IconButton(
-                          icon: const Icon(Icons.tune_rounded),
-                          onPressed: home.sleepMenu),
+                          icon: const Icon(Icons.tune_rounded), onPressed: home.sleepMenu),
                     ])),
               ])),
           const SizedBox(height: 12),
@@ -1526,8 +1639,6 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 }
-
-/* ================== КАРТОЧКА ТРЕКА ================== */
 
 class TrackSheet extends StatefulWidget {
   final _HomeState home;
@@ -1553,9 +1664,7 @@ class _TrackSheetState extends State<TrackSheet> {
           SizedBox(
             height: 320,
             child: Stack(fit: StackFit.expand, children: [
-              art != null
-                  ? Image(image: art, fit: BoxFit.cover)
-                  : home.cover(id, 320),
+              art != null ? Image(image: art, fit: BoxFit.cover) : home.cover(id, 320),
               DecoratedBox(
                   decoration: BoxDecoration(
                       gradient: LinearGradient(
@@ -1575,8 +1684,7 @@ class _TrackSheetState extends State<TrackSheet> {
                           Text(home.titleOf(id),
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                  fontSize: 28, fontWeight: FontWeight.w800)),
+                              style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
                           const SizedBox(height: 4),
                           Text(home.artistOf(id),
                               maxLines: 1,
@@ -1618,8 +1726,8 @@ class _TrackSheetState extends State<TrackSheet> {
                 IconButton(
                     icon: const Icon(Icons.ios_share_rounded),
                     onPressed: () {
-                      Clipboard.setData(ClipboardData(
-                          text: '${home.titleOf(id)} — ${home.artistOf(id)}'));
+                      Clipboard.setData(
+                          ClipboardData(text: '${home.titleOf(id)} — ${home.artistOf(id)}'));
                       home.say('Скопировано');
                     }),
               ])),
@@ -1650,8 +1758,8 @@ class _TrackSheetState extends State<TrackSheet> {
                           ? Image(image: art, fit: BoxFit.cover)
                           : Container(color: pill))),
               title: const Text('Перейти к артисту'),
-              trailing: Text(home.artistOf(id),
-                  style: const TextStyle(color: soft, fontSize: 14)),
+              trailing:
+                  Text(home.artistOf(id), style: const TextStyle(color: soft, fontSize: 14)),
               onTap: () {
                 Navigator.pop(context);
                 home.goToArtist(home.artistOf(id));
@@ -1667,8 +1775,8 @@ class _TrackSheetState extends State<TrackSheet> {
               leading: const Icon(Icons.copy_rounded),
               title: const Text('Копировать'),
               onTap: () {
-                Clipboard.setData(ClipboardData(
-                    text: '${home.titleOf(id)} — ${home.artistOf(id)}'));
+                Clipboard.setData(
+                    ClipboardData(text: '${home.titleOf(id)} — ${home.artistOf(id)}'));
                 Navigator.pop(context);
                 home.say('Скопировано');
               }),
@@ -1678,8 +1786,6 @@ class _TrackSheetState extends State<TrackSheet> {
     );
   }
 }
-
-/* ================== PAINTERS / WIDGETS ================== */
 
 class Dots extends CustomPainter {
   Dots(this.t);

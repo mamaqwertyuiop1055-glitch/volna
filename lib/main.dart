@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
@@ -27,6 +29,12 @@ Future<void> main() async {
       home: const Home()));
 }
 
+String norm(String t) => t.toLowerCase().replaceAll('ё', 'е').trim();
+String greeting() {
+  final h = DateTime.now().hour;
+  return h < 6 ? 'Доброй ночи' : h < 12 ? 'Доброе утро' : h < 18 ? 'Добрый день' : 'Добрый вечер';
+}
+
 String keyOf(String p) => p.split('/').last;
 String nameOf(String p) => keyOf(p).replaceFirst(RegExp(r'\.[^.]+$'), '');
 
@@ -38,7 +46,9 @@ Uint8List? id3Art(File f) {
     final h = r.readSync(10);
     if (h.length < 10 || String.fromCharCodes(h.take(3)) != 'ID3' || h[3] < 3) return null;
     int num(List<int> b, int bits) => b.fold(0, (a, x) => (a << bits) | x);
-    final d = r.readSync(num(h.sublist(6), 7));
+    final len = num(h.sublist(6), 7);
+    if (len <= 0 || len > 10 * 1024 * 1024) return null;
+    final d = r.readSync(len);
     var i = 0;
     while (i + 10 < d.length && d[i] != 0) {
       final size = num(d.sublist(i + 4, i + 8), h[3] == 4 ? 7 : 8);
@@ -61,11 +71,15 @@ Uint8List? id3Art(File f) {
 }
 
 final artCache = <String, ImageProvider?>{};
+Future<Map<String, Uint8List?>> readArts(List<String> list) =>
+    Isolate.run(() => {
+          for (final p in list)
+            if (!File('$p.jpg').existsSync()) p: id3Art(File(p))
+        });
 ImageProvider? artOf(String path) => artCache.putIfAbsent(path, () {
       final side = File('$path.jpg');
       if (side.existsSync()) return FileImage(side);
-      final b = id3Art(File(path));
-      return b == null ? null : MemoryImage(b);
+      return null;
     });
 
 Widget cover(String path, double size) {
@@ -95,7 +109,7 @@ class Home extends StatefulWidget {
 
 class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   final player = AudioPlayer();
-  late final anim = AnimationController(vsync: this, duration: const Duration(seconds: 4))..repeat();
+  late final anim = AnimationController(vsync: this, duration: const Duration(seconds: 4));
   late Directory dir;
   ConcatenatingAudioSource? queue;
   List<String> songs = [], recent = [];
@@ -104,7 +118,25 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   List<Map> found = [];
   String clientId = '', query = '', filter = '', flow = '';
   int tab = 0;
-  bool busy = false, ready = false;
+  bool busy = false, loading = false, searched = false, ready = false;
+  Timer? debounce, sleep;
+  String net = '';
+  int seq = 0;
+  Set<String> hidden = {};
+  Future<void> saving = Future.value();
+  final subs = <StreamSubscription>[];
+
+  @override
+  void dispose() {
+    for (final s in subs) {
+      s.cancel();
+    }
+    debounce?.cancel();
+    sleep?.cancel();
+    anim.dispose();
+    player.dispose();
+    super.dispose();
+  }
 
   File get state => File('${dir.path}/state.json');
 
@@ -123,30 +155,43 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       final old = File('${dir.path}/favorites.txt');
       if (await old.exists()) s = {'likes': await old.readAsLines()};
     }
+    hidden = Set<String>.from(s['hidden'] ?? []);
     likes = Set<String>.from(s['likes'] ?? []);
     recent = List<String>.from(s['recent'] ?? []);
     mood = Map<String, String>.from(s['mood'] ?? {});
     clientId = s['id'] ?? '';
     scan();
-    ready = true;
+    if (mounted) setState(() => ready = true);
     // вернуть последнюю песню после перезапуска
     final last = songs.indexWhere((p) => recent.isNotEmpty && keyOf(p) == recent.first);
     if (last >= 0) await play(songs, last, start: false);
-    player.sequenceStateStream.listen((q) {
+    subs.add(player.playingStream.listen((on) {
+      on ? anim.repeat() : anim.stop();
+      if (mounted) setState(() {});
+    }));
+    subs.add(player.sequenceStateStream.listen((q) {
       final item = q?.currentSource?.tag as MediaItem?;
-      if (item == null) return;
+      if (item == null || !mounted) return;
       final k = keyOf(item.id);
+      if (hidden.contains(k) && player.hasNext) {
+        player.seekToNext();
+        return;
+      }
       setState(() => recent = [k, ...recent.where((e) => e != k)].take(30).toList());
       save();
-    });
+    }));
   }
 
-  void save() => state.writeAsStringSync(jsonEncode({
+  void save() {
+    final data = jsonEncode({
+        'hidden': hidden.toList(),
         'likes': likes.toList(),
         'recent': recent,
         'mood': mood,
         'id': clientId
-      }));
+    });
+    saving = saving.then((_) => state.writeAsString(data)).then((_) {}).catchError((_) {});
+  }
 
   void scan() => setState(() {
         artCache.clear();
@@ -157,14 +202,30 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
             .where((p) => exts.contains(p.split('.').last.toLowerCase()))
             .toList()
           ..sort((a, b) => nameOf(a).compareTo(nameOf(b)));
+        loadArts();
       });
+
+  Future<void> loadArts() async {
+    final arts = await readArts([...songs]);
+    if (!mounted) return;
+    setState(() {
+      for (final e in arts.entries) {
+        final b = e.value;
+        if (b != null && !File('${e.key}.jpg').existsSync()) artCache[e.key] = MemoryImage(b);
+      }
+    });
+  }
 
   void say(String t) {
     if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
   }
 
   AudioSource source(String p) =>
-      AudioSource.uri(Uri.file(p), tag: MediaItem(id: p, title: nameOf(p)));
+      AudioSource.uri(Uri.file(p), tag: MediaItem(
+          id: p,
+          title: nameOf(p).split(' - ').last,
+          artist: nameOf(p).contains(' - ') ? nameOf(p).split(' - ').first : 'Волна',
+          artUri: File('$p.jpg').existsSync() ? Uri.file('$p.jpg') : null));
 
   Future<void> play(List<String> list, int i, {bool start = true}) async {
     queue = ConcatenatingAudioSource(children: list.map(source).toList());
@@ -179,7 +240,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   /// Поток: песни нужного настроения, любимые чаще попадают в начало.
   void startFlow() {
     final rnd = Random();
-    final list = songs.where((p) => flow.isEmpty || mood[keyOf(p)] == flow).toList();
+    final list = songs.where((p) => !hidden.contains(keyOf(p)) && (flow.isEmpty || mood[keyOf(p)] == flow)).toList();
     if (list.isEmpty) return say('Отметьте песни: долгое нажатие → настроение');
     final score = {
       for (final p in list)
@@ -200,8 +261,10 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     scan();
   }
 
-  Future<List<int>> get(Uri u) async {
-    final c = HttpClient();
+  Future<List<int>> get(Uri u) => fetch(u).timeout(const Duration(seconds: 60));
+
+  Future<List<int>> fetch(Uri u) async {
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final r = await (await c.getUrl(u)).close();
       if (r.statusCode != 200) throw const HttpException('error');
@@ -213,6 +276,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
 
   Future<void> search() async {
     if (clientId.isEmpty) return say('Сначала вставьте Client ID');
+    final my = ++seq;
     setState(() => busy = true);
     try {
       final j = jsonDecode(utf8.decode(await get(Uri.https('api.jamendo.com', '/v3.0/tracks/', {
@@ -220,23 +284,24 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
         'format': 'json',
         'limit': '40',
         'audiodlformat': 'mp32',
-        if (query.isNotEmpty) 'search': query,
-        if (filter.isNotEmpty) 'fuzzytags': filter,
+        if (tab == 3) 'order': 'releasedate_desc' else if (net.isNotEmpty) 'search': net,
+        if (tab != 3 && filter.isNotEmpty) 'fuzzytags': filter,
       }))));
       if (j['headers']['status'] != 'success') throw const FormatException();
+      if (my != seq || !mounted) return;
       found = [
         for (final Map t in j['results'])
           if (t['audiodownload_allowed'] == true) t
       ];
       if (found.isEmpty) say('Ничего не найдено. Попробуйте по-английски');
     } catch (_) {
-      say('Поиск не удался: проверьте интернет и Client ID');
+      if (my == seq && mounted) say('Поиск не удался: проверьте интернет и Client ID');
     }
-    setState(() => busy = false);
+    if (mounted && my == seq) setState(() { busy = false; searched = true; });
   }
 
   Future<void> download(Map t) async {
-    setState(() => busy = true);
+    setState(() => loading = true);
     try {
       final name = '${t['artist_name']} - ${t['name']} ${t['id']}'
           .replaceAll(RegExp(r'[/\\:]'), ' ');
@@ -252,7 +317,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     } catch (_) {
       say('Не удалось скачать');
     }
-    setState(() => busy = false);
+    if (mounted) setState(() => loading = false);
   }
 
   void menu(String p) => showModalBottomSheet(
@@ -275,8 +340,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                 ? play([p], 0)
                 : queue!.insert((player.currentIndex ?? -1) + 1, source(p));
           }),
-          item(Icons.sentiment_very_satisfied_rounded, 'Весёлая', () => mood[keyOf(p)] = 'happy'),
-          item(Icons.sentiment_dissatisfied_rounded, 'Грустная', () => mood[keyOf(p)] = 'sad'),
+          item(Icons.wb_sunny_outlined, 'Весёлая', () => mood[keyOf(p)] = 'happy'),
+          item(Icons.water_drop_outlined, 'Грустная', () => mood[keyOf(p)] = 'sad'),
           item(Icons.close_rounded, 'Убрать настроение', () => mood.remove(keyOf(p))),
         ]));
       });
@@ -292,12 +357,15 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                 style: const TextStyle(color: soft)),
         onTap: () => play(list, i),
         onLongPress: () => menu(p),
-        trailing: IconButton(
-            icon: Icon(likes.contains(k) ? Icons.favorite_rounded : Icons.favorite_border_rounded),
-            onPressed: () {
-              setState(() => likes.contains(k) ? likes.remove(k) : likes.add(k));
-              save();
-            }));
+        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+          IconButton(
+              icon: Line('heart', fill: likes.contains(k)),
+              onPressed: () {
+                setState(() => likes.contains(k) ? likes.remove(k) : likes.add(k));
+                save();
+              }),
+          IconButton(icon: const Icon(Icons.more_vert_rounded, color: soft), onPressed: () => menu(p)),
+        ]));
   }
 
   Widget chips(String value, ValueChanged<String> set) => Wrap(
@@ -313,7 +381,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
               labelStyle: TextStyle(color: value == m.key ? Colors.black : Colors.white),
               backgroundColor: pill,
               shape: const StadiumBorder(),
-              onSelected: (_) => setState(() => set(m.key)))
+              onSelected: (_) {
+                set(m.key);
+              })
       ]);
 
   Widget title(String t) => Padding(
@@ -333,32 +403,139 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
               border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(30), borderSide: BorderSide.none))));
 
+  void react(bool like) {
+    final item = player.sequenceState?.currentSource?.tag as MediaItem?;
+    if (item == null) return say('Сначала включите песню');
+    final k = keyOf(item.id);
+    setState(() {
+      like ? likes.add(k) : likes.remove(k);
+      like ? hidden.remove(k) : hidden.add(k);
+    });
+    save();
+    say(like ? 'Добавлено в любимые' : 'Убрано из потока');
+    if (!like) player.seekToNext();
+  }
+
+  String time(dynamic sec) {
+    final v = int.tryParse('$sec') ?? 0;
+    return '${v ~/ 60}:${(v % 60).toString().padLeft(2, '0')}';
+  }
+
+  void radar() {
+    if (clientId.isEmpty) return say('Сначала вставьте Client ID в поиске');
+    search();
+  }
+
+  Widget nowCard() {
+    final item = player.sequenceState!.currentSource!.tag as MediaItem;
+    return Container(
+        margin: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(color: card, borderRadius: BorderRadius.circular(26)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: openPlayer,
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                Text(item.artist ?? '', maxLines: 1, style: const TextStyle(color: soft)),
+              ])),
+          seekBar(),
+          Wrap(alignment: WrapAlignment.center, children: [
+            IconButton(onPressed: player.seekToPrevious, icon: const Icon(Icons.skip_previous_rounded)),
+            playButton(),
+            IconButton(onPressed: player.seekToNext, icon: const Icon(Icons.skip_next_rounded)),
+            IconButton(onPressed: openQueue, icon: const Icon(Icons.queue_music_rounded)),
+            IconButton(onPressed: sleepMenu, icon: const Icon(Icons.bedtime_outlined)),
+          ]),
+        ]));
+  }
+
+  void openQueue() => showModalBottomSheet(
+      context: context,
+      backgroundColor: pill,
+      builder: (c) => ListView(children: [
+            title('Очередь'),
+            for (final (i, a) in (player.sequence ?? []).indexed)
+              ListTile(
+                  title: Text((a.tag as MediaItem).title),
+                  selected: i == player.currentIndex,
+                  onTap: () {
+                    player.seek(Duration.zero, index: i);
+                    Navigator.pop(c);
+                  }),
+          ]));
+
+  void sleepMenu() => showModalBottomSheet(
+      context: context,
+      backgroundColor: pill,
+      builder: (c) => SafeArea(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+            for (final m in [15, 30, 60, 0])
+              ListTile(
+                  title: Text(m == 0 ? 'Выключить таймер' : 'Остановить через $m мин'),
+                  onTap: () {
+                    sleep?.cancel();
+                    if (m > 0) sleep = Timer(Duration(minutes: m), player.pause);
+                    Navigator.pop(c);
+                  }),
+          ])));
+
+  String draftId = '';
+
+  List<Widget> idForm(VoidCallback then) {
+    void ok() {
+      if (draftId.isEmpty) return say('Вставьте Client ID');
+      setState(() => clientId = draftId);
+      save();
+      then();
+    }
+
+    return [
+      field('Client ID с devportal.jamendo.com', (v) => draftId = v.trim(), (_) => ok()),
+      Center(child: TextButton(onPressed: ok, child: const Text('Сохранить ключ'))),
+    ];
+  }
+
   List<Widget> get page {
     if (tab == 0) {
       final byKey = {for (final p in songs) keyOf(p): p};
-      final last = recent.map((k) => byKey[k]).whereType<String>().take(10).toList();
+      final last = recent.map((k) => byKey[k]).whereType<String>().where((p) => !hidden.contains(keyOf(p))).take(10).toList();
       return [
+        Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: CustomPaint(size: const Size(34, 34), painter: Logo()))),
         SizedBox(
-            height: 180,
+            height: 150,
             child: AnimatedBuilder(
                 animation: anim,
                 builder: (_, __) => CustomPaint(painter: Dots(player.playing ? anim.value : 0)))),
-        const Center(child: Text('Мой поток', style: TextStyle(fontSize: 38, fontWeight: FontWeight.w800))),
-        const SizedBox(height: 12),
-        chips(flow, (v) => flow = v),
-        const SizedBox(height: 16),
-        Center(
-            child: IconButton.filled(
-                iconSize: 44,
-                padding: const EdgeInsets.all(16),
-                onPressed: startFlow,
-                icon: const Icon(Icons.play_arrow_rounded))),
+        Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(children: [
+              Expanded(
+                  child: Text('${greeting()},\nзвуки для вас',
+                      style: const TextStyle(fontSize: 28, height: 1, fontWeight: FontWeight.w800))),
+              IconButton(onPressed: () => react(true), icon: const Line('heart')),
+              IconButton.filled(
+                  padding: const EdgeInsets.all(18),
+                  onPressed: () => player.playing ? player.pause() : startFlow(),
+                  icon: Morph(player.playing, Colors.black)),
+              IconButton(onPressed: () => react(false), icon: const Line('broken')),
+            ])),
+        const Center(child: Text('Мой поток', style: TextStyle(color: soft, fontSize: 17))),
+        const SizedBox(height: 8),
+        chips(flow, (v) => setState(() => flow = v)),
+        if (player.sequenceState?.currentSource != null) nowCard(),
         if (last.isNotEmpty) title('Недавнее'),
         for (var i = 0; i < last.length; i++) row(last, i),
       ];
     }
     if (tab == 1) {
-      final list = songs.where((p) => nameOf(p).toLowerCase().contains(query.toLowerCase())).toList();
+      final list = songs.where((p) => norm(nameOf(p)).contains(norm(query))).toList();
       return [
         title('Мои песни'),
         field('Найти у себя', (v) => setState(() => query = v)),
@@ -366,26 +543,53 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
         for (var i = 0; i < list.length; i++) row(list, i),
       ];
     }
+    if (tab == 3) {
+      return [
+        title('Радар'),
+        if (clientId.isEmpty) ...idForm(radar),
+        const Center(child: Text('Новинки Jamendo', style: TextStyle(color: soft))),
+        Center(child: TextButton(onPressed: radar, child: const Text('Обновить'))),
+        if (busy) const LinearProgressIndicator(),
+        for (final t in found)
+          ListTile(
+              title: Text('${t['name']}', maxLines: 1),
+              subtitle: Text('${t['artist_name']} · ${time(t['duration'])}', style: const TextStyle(color: soft)),
+              trailing: IconButton(
+                  icon: const Icon(Icons.download_rounded),
+                  onPressed: loading ? null : () => download(t))),
+      ];
+    }
     return [
       title('Поиск'),
-      if (clientId.isEmpty)
-        field('Client ID с devportal.jamendo.com', (_) {}, (v) {
-          setState(() => clientId = v.trim());
-          save();
-        }),
-      field('Артист или название', (v) => query = v, (_) => search()),
+      if (clientId.isEmpty) ...idForm(search),
+      field('Артист или название', (v) {
+        net = v;
+        debounce?.cancel();
+        if (v.trim().length <= 1) {
+          seq++;
+          setState(() {
+            found = [];
+            searched = false;
+            busy = false;
+          });
+        } else if (clientId.isNotEmpty) {
+          debounce = Timer(const Duration(milliseconds: 350), search);
+        }
+      }, (_) => search()),
       chips(filter, (v) {
-        filter = v;
+        setState(() => filter = v);
         search();
       }),
       if (busy) const Padding(padding: EdgeInsets.all(16), child: LinearProgressIndicator()),
+      if (searched && !busy && found.isEmpty)
+        const Center(child: Padding(padding: EdgeInsets.all(24), child: Text('Ничего не нашли', style: TextStyle(color: soft)))),
       for (final t in found)
         ListTile(
             title: Text('${t['name']}', maxLines: 1, overflow: TextOverflow.ellipsis),
             subtitle: Text('${t['artist_name']}', style: const TextStyle(color: soft)),
             trailing: IconButton(
                 icon: const Icon(Icons.download_rounded),
-                onPressed: busy ? null : () => download(t))),
+                onPressed: loading ? null : () => download(t))),
     ];
   }
 
@@ -394,7 +598,26 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       builder: (_, s) => IconButton(
           iconSize: 36,
           onPressed: player.playing ? player.pause : player.play,
-          icon: Icon(player.playing ? Icons.pause_rounded : Icons.play_arrow_rounded)));
+          icon: Morph(player.playing, Colors.white)));
+
+  Widget seekBar() => StreamBuilder<bool>(
+      stream: player.playingStream,
+      builder: (_, __) => StreamBuilder<Duration>(
+          stream: player.positionStream,
+          builder: (_, s) => LayoutBuilder(builder: (_, box) {
+                final total = player.duration?.inMilliseconds ?? 0;
+                final ms = (s.data ?? player.position).inMilliseconds;
+                void seek(double x) => player.seek(Duration(
+                    milliseconds: ((x / box.maxWidth).clamp(0.0, 1.0) * total).round()));
+                return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapDown: (d) => seek(d.localPosition.dx),
+                    onHorizontalDragUpdate: (d) => seek(d.localPosition.dx),
+                    child: CustomPaint(
+                        size: Size(box.maxWidth, 44),
+                        painter: Wavy(total == 0 ? 0 : (ms / total).clamp(0.0, 1.0),
+                            player.playing ? ms / 120 : null)));
+              })));
 
   void openPlayer() => showModalBottomSheet(
       context: context,
@@ -406,11 +629,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
           builder: (context, s) {
             final item = player.sequenceState?.currentSource?.tag as MediaItem?;
             if (item == null) return const SizedBox();
-            final total = player.duration?.inMilliseconds ?? 0;
-            final at = total == 0 ? 0.0 : ((s.data?.inMilliseconds ?? 0) / total).clamp(0.0, 1.0);
             final width = MediaQuery.sizeOf(context).width;
-            void seek(double x) => player.seek(Duration(
-                milliseconds: (((x - 24) / (width - 48)).clamp(0, 1) * total).round()));
             return Padding(
                 padding: const EdgeInsets.all(24),
                 child: Column(children: [
@@ -420,14 +639,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                   const Spacer(),
                   Text(item.title, maxLines: 2, textAlign: TextAlign.center,
                       style: const TextStyle(fontSize: 25, fontWeight: FontWeight.w800)),
+                  Text(item.artist ?? '', style: const TextStyle(color: soft, fontSize: 15)),
                   const SizedBox(height: 16),
-                  GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTapDown: (d) => seek(d.globalPosition.dx),
-                      onHorizontalDragUpdate: (d) => seek(d.globalPosition.dx),
-                      child: CustomPaint(
-                          size: const Size(double.infinity, 44),
-                          painter: Wavy(at, player.playing ? (s.data?.inMilliseconds ?? 0) / 120 : null))),
+                  seekBar(),
                   Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
                     IconButton(iconSize: 44, onPressed: player.seekToPrevious, icon: const Icon(Icons.skip_previous_rounded)),
                     playButton(),
@@ -453,20 +667,31 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                       child: ListTile(
                           leading: cover(item.id, 44),
                           title: Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                          trailing: playButton(),
+                          subtitle: Text(item.artist ?? '', maxLines: 1, style: const TextStyle(color: soft)),
+                          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                            IconButton(
+                                onPressed: () => react(true),
+                                icon: const Icon(Icons.add_rounded)),
+                            playButton(),
+                          ]),
                           onTap: openPlayer)),
                 Container(
                     decoration: BoxDecoration(color: card, borderRadius: BorderRadius.circular(30)),
                     child: Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
-                      for (final (i, icon) in [Icons.home_rounded, Icons.library_music_rounded, Icons.search_rounded].indexed)
+                      for (final (i, icon) in ['home', 'bag', 'search', 'radar'].indexed)
                         IconButton(
-                            iconSize: 28,
-                            color: tab == i ? Colors.white : soft,
+                            
                             onPressed: () {
                               query = '';
-                              setState(() => tab = i);
+                              debounce?.cancel();
+                              setState(() {
+                                tab = i;
+                                found = [];
+                                searched = false;
+                              });
+                              if (i == 3) radar();
                             },
-                            icon: Icon(icon))
+                            icon: Line(icon, color: tab == i ? Colors.white : soft))
                     ])),
               ]))),
     );
@@ -509,13 +734,117 @@ class Wavy extends CustomPainter {
       ..strokeWidth = 4;
     final path = Path()..moveTo(0, mid);
     for (var v = 0.0; v < x; v += 2) {
-      path.lineTo(v, mid + (phase == null ? 0 : 4 * sin((v - phase!) / 5)));
+      final p = phase;
+      final fade = ((x - v) / 12).clamp(0.0, 1.0) * ((v + 6) / 12).clamp(0.0, 1.0);
+      path.lineTo(v, mid + (p == null ? 0 : 4 * fade * sin((v - p) / 5)));
     }
+    path.lineTo(x, mid);
     c.drawPath(path, line);
     c.drawLine(Offset(x, mid - 10), Offset(x, mid + 10), line);
-    c.drawLine(Offset(min(x + 8, s.width), mid), Offset(s.width, mid), line..color = pill);
+    c.drawLine(Offset(min(x + 8, s.width), mid), Offset(s.width, mid), line..color = const Color(0xFF3A3A3C));
   }
 
   @override
   bool shouldRepaint(Wavy old) => true;
+}
+
+class Morph extends StatelessWidget {
+  const Morph(this.on, this.color, {super.key});
+  final bool on;
+  final Color color;
+  @override
+  Widget build(BuildContext context) => TweenAnimationBuilder<double>(
+      tween: Tween(end: on ? 1 : 0),
+      duration: const Duration(milliseconds: 350),
+      curve: Curves.easeOutCubic,
+      builder: (_, v, __) => AnimatedIcon(
+          icon: AnimatedIcons.play_pause,
+          progress: AlwaysStoppedAnimation(v),
+          color: color,
+          size: 32));
+}
+
+class Line extends StatelessWidget {
+  const Line(this.name, {super.key, this.color = Colors.white, this.fill = false});
+  final String name;
+  final Color color;
+  final bool fill;
+  @override
+  Widget build(BuildContext context) =>
+      CustomPaint(size: const Size(24, 24), painter: LinePainter(name, color, fill));
+}
+
+class LinePainter extends CustomPainter {
+  LinePainter(this.name, this.color, this.fill);
+  final String name;
+  final Color color;
+  final bool fill;
+  @override
+  void paint(Canvas c, Size size) {
+    final p = Paint()
+      ..color = color
+      ..style = fill ? PaintingStyle.fill : PaintingStyle.stroke
+      ..strokeWidth = 1.8
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final d = Path();
+    if (name == 'heart' || name == 'broken') {
+      d
+        ..moveTo(12, 21)
+        ..cubicTo(5, 14, 2, 12, 2, 8.5)
+        ..cubicTo(2, 2.5, 9, 1.5, 12, 6)
+        ..cubicTo(15, 1.5, 22, 2.5, 22, 8.5)
+        ..cubicTo(22, 12, 19, 14, 12, 21)
+        ..close();
+      if (name == 'broken') {
+        d..moveTo(12, 6)..lineTo(10, 10)..lineTo(14, 13)..lineTo(12, 17);
+      }
+    } else if (name == 'home') {
+      d
+        ..addPolygon(const [Offset(12, 3), Offset(20, 9), Offset(20, 20), Offset(4, 20), Offset(4, 9)], true)
+        ..moveTo(9, 16)
+        ..lineTo(15, 16);
+    } else if (name == 'bag') {
+      d
+        ..addRRect(RRect.fromLTRBR(5, 9, 19, 20, const Radius.circular(2)))
+        ..moveTo(9, 9)
+        ..cubicTo(9, 3, 15, 3, 15, 9);
+    } else if (name == 'radar') {
+      d
+        ..addOval(Rect.fromCircle(center: const Offset(12, 12), radius: 9));
+    } else {
+      d
+        ..addOval(Rect.fromCircle(center: const Offset(11, 11), radius: 7))
+        ..moveTo(16, 16)
+        ..lineTo(21, 21);
+    }
+    c.drawPath(d, p);
+    if (name == 'radar') c.drawCircle(const Offset(12, 12), 3, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(LinePainter o) => o.name != name || o.color != color || o.fill != fill;
+}
+
+class Logo extends CustomPainter {
+  @override
+  void paint(Canvas c, Size s) {
+    c.drawRRect(RRect.fromRectAndRadius(Offset.zero & s, const Radius.circular(9)),
+        Paint()..color = Colors.white);
+    final p = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.4
+      ..strokeCap = StrokeCap.round;
+    for (final y in [11.0, 17.0, 23.0]) {
+      c.drawPath(
+          Path()
+            ..moveTo(7, y)
+            ..quadraticBezierTo(12, y - 4, 17, y)
+            ..quadraticBezierTo(22, y + 4, 27, y),
+          p);
+    }
+  }
+
+  @override
+  bool shouldRepaint(Logo old) => false;
 }

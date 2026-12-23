@@ -160,7 +160,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     recent = List<String>.from(s['recent'] ?? []);
     mood = Map<String, String>.from(s['mood'] ?? {});
     clientId = s['id'] ?? '';
-    scan();
+    await scan();
     if (mounted) setState(() => ready = true);
     // вернуть последнюю песню после перезапуска
     final last = songs.indexWhere((p) => recent.isNotEmpty && keyOf(p) == recent.first);
@@ -193,17 +193,20 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     saving = saving.then((_) => state.writeAsString(data)).then((_) {}).catchError((_) {});
   }
 
-  void scan() => setState(() {
-        artCache.clear();
-        songs = dir
-            .listSync(recursive: true)
-            .whereType<File>()
-            .map((f) => f.path)
-            .where((p) => exts.contains(p.split('.').last.toLowerCase()))
-            .toList()
-          ..sort((a, b) => nameOf(a).compareTo(nameOf(b)));
-        loadArts();
-      });
+  Future<void> scan() async {
+    final all = await dir.list(recursive: true).toList();
+    if (!mounted) return;
+    setState(() {
+      artCache.clear();
+      songs = all
+          .whereType<File>()
+          .map((f) => f.path)
+          .where((p) => exts.contains(p.split('.').last.toLowerCase()))
+          .toList()
+        ..sort((a, b) => nameOf(a).compareTo(nameOf(b)));
+    });
+    loadArts();
+  }
 
   Future<void> loadArts() async {
     final arts = await readArts([...songs]);
@@ -427,7 +430,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   }
 
   Widget nowCard() {
-    final item = player.sequenceState!.currentSource!.tag as MediaItem;
+    final item = player.sequenceState?.currentSource?.tag;
+    if (item is! MediaItem) return const SizedBox.shrink();
     return Container(
         margin: const EdgeInsets.all(16),
         padding: const EdgeInsets.all(16),
@@ -600,28 +604,12 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
           onPressed: player.playing ? player.pause : player.play,
           icon: Morph(player.playing, Colors.white)));
 
-  Widget seekBar() => StreamBuilder<bool>(
-      stream: player.playingStream,
-      builder: (_, __) => StreamBuilder<Duration>(
-          stream: player.positionStream,
-          builder: (_, s) => LayoutBuilder(builder: (_, box) {
-                final total = player.duration?.inMilliseconds ?? 0;
-                final ms = (s.data ?? player.position).inMilliseconds;
-                void seek(double x) => player.seek(Duration(
-                    milliseconds: ((x / box.maxWidth).clamp(0.0, 1.0) * total).round()));
-                return GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapDown: (d) => seek(d.localPosition.dx),
-                    onHorizontalDragUpdate: (d) => seek(d.localPosition.dx),
-                    child: CustomPaint(
-                        size: Size(box.maxWidth, 44),
-                        painter: Wavy(total == 0 ? 0 : (ms / total).clamp(0.0, 1.0),
-                            player.playing ? ms / 120 : null)));
-              })));
+  Widget seekBar() => SeekBar(player, anim);
 
   void openPlayer() => showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      enableDrag: false,
       useSafeArea: true,
       backgroundColor: Colors.black,
       builder: (_) => StreamBuilder<Duration>(
@@ -633,7 +621,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
             return Padding(
                 padding: const EdgeInsets.all(24),
                 child: Column(children: [
-                  const Icon(Icons.keyboard_arrow_down_rounded, color: soft),
+                  IconButton(
+                      onPressed: () => Navigator.pop(context),
+                      icon: const Icon(Icons.keyboard_arrow_down_rounded, color: soft)),
                   const Spacer(),
                   cover(item.id, min(width - 80, 320)),
                   const Spacer(),
@@ -689,7 +679,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                                 found = [];
                                 searched = false;
                               });
-                              if (i == 3) radar();
+                              draftId = '';
+                              if (i == 3 && clientId.isNotEmpty) radar();
                             },
                             icon: Line(icon, color: tab == i ? Colors.white : soft))
                     ])),
@@ -736,7 +727,7 @@ class Wavy extends CustomPainter {
     for (var v = 0.0; v < x; v += 2) {
       final p = phase;
       final fade = ((x - v) / 12).clamp(0.0, 1.0) * ((v + 6) / 12).clamp(0.0, 1.0);
-      path.lineTo(v, mid + (p == null ? 0 : 4 * fade * sin((v - p) / 5)));
+      path.lineTo(v, mid + (p == null ? 0 : 6 * fade * sin((v - p) / 5)));
     }
     path.lineTo(x, mid);
     c.drawPath(path, line);
@@ -761,7 +752,7 @@ class Morph extends StatelessWidget {
           icon: AnimatedIcons.play_pause,
           progress: AlwaysStoppedAnimation(v),
           color: color,
-          size: 32));
+          size: 28));
 }
 
 class Line extends StatelessWidget {
@@ -847,4 +838,56 @@ class Logo extends CustomPainter {
 
   @override
   bool shouldRepaint(Logo old) => false;
+}
+
+class SeekBar extends StatefulWidget {
+  const SeekBar(this.player, this.anim, {super.key});
+  final AudioPlayer player;
+  final Animation<double> anim;
+  @override
+  State<SeekBar> createState() => _SeekBarState();
+}
+
+class _SeekBarState extends State<SeekBar> {
+  double? drag;
+
+  @override
+  Widget build(BuildContext context) {
+    final player = widget.player;
+    return StreamBuilder<Duration>(
+        stream: player.positionStream,
+        builder: (_, __) => AnimatedBuilder(
+            animation: widget.anim,
+            builder: (_, __) {
+              final total = player.duration?.inMilliseconds ?? 0;
+              final at = drag ??
+                  (total == 0 ? 0.0 : (player.position.inMilliseconds / total).clamp(0.0, 1.0));
+              return SizedBox(
+                  height: 44,
+                  child: Stack(fit: StackFit.expand, children: [
+                    Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        child: CustomPaint(
+                            painter: Wavy(at, player.playing && drag == null
+                                ? widget.anim.value * 60 * pi
+                                : null))),
+                    SliderTheme(
+                        data: const SliderThemeData(
+                            trackHeight: 0,
+                            activeTrackColor: Colors.transparent,
+                            inactiveTrackColor: Colors.transparent,
+                            thumbColor: Colors.transparent,
+                            overlayColor: Colors.transparent,
+                            thumbShape: RoundSliderThumbShape(enabledThumbRadius: 12, elevation: 0, pressedElevation: 0),
+                            overlayShape: RoundSliderOverlayShape(overlayRadius: 12)),
+                        child: Slider(
+                            value: at,
+                            onChanged: total == 0 ? null : (v) => setState(() => drag = v),
+                            onChangeEnd: (v) async {
+                              await player.seek(Duration(milliseconds: (v * total).round()));
+                              if (mounted) setState(() => drag = null);
+                            })),
+                  ]));
+            }));
+  }
 }

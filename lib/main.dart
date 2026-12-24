@@ -16,11 +16,11 @@ const exts = ['mp3', 'm4a', 'aac', 'wav', 'flac'];
 const card = Color(0xFF141414), pill = Color(0xFF1C1C1E), soft = Color(0xFF8E8E93);
 
 const moodQueries = {
-  'sad': ['sad songs', 'depression playlist', 'грустные песни', 'melancholy', 'sad indie'],
-  'happy': ['happy songs', 'upbeat pop', 'весёлые песни', 'dance hits', 'feel good'],
-  'night': ['night chill', 'late night lofi', 'тихие песни для ночи', 'ambient'],
+  'sad': ['sad songs', 'depression playlist', 'грустные песни', 'melancholy'],
+  'happy': ['happy songs', 'upbeat pop', 'весёлые песни', 'dance hits'],
+  'night': ['night chill', 'late night lofi', 'тихие песни для ночи'],
   'aggressive': ['phonk', 'hard rock', 'metal', 'агрессивные песни'],
-  'calm': ['calm piano', 'relaxing music', 'спокойная музыка', 'lofi chill'],
+  'calm': ['calm piano', 'relaxing music', 'спокойная музыка'],
 };
 const moodLabels = {
   '': 'Всё',
@@ -31,11 +31,11 @@ const moodLabels = {
   'calm': 'Спокойные',
 };
 const moodTags = {
-  'sad': ['sad', 'depress', 'melanchol', 'груст', 'депресс', 'печаль', 'тоска', 'lonely'],
-  'happy': ['happy', 'upbeat', 'dance', 'pop', 'весел', 'радост', 'танц', 'summer'],
-  'night': ['night', 'chill', 'lofi', 'ambient', 'ночь', 'тих', 'спокой', 'sleep'],
-  'aggressive': ['phonk', 'rock', 'metal', 'hard', 'агресс', 'trap', 'rage'],
-  'calm': ['calm', 'piano', 'relax', 'спокой', 'медитац', 'acoustic', 'soft'],
+  'sad': ['sad', 'depress', 'melanchol', 'груст', 'депресс', 'печаль', 'тоска'],
+  'happy': ['happy', 'upbeat', 'dance', 'pop', 'весел', 'радост', 'танц'],
+  'night': ['night', 'chill', 'lofi', 'ambient', 'ночь', 'тих', 'спокой'],
+  'aggressive': ['phonk', 'rock', 'metal', 'hard', 'агресс'],
+  'calm': ['calm', 'piano', 'relax', 'спокой', 'медитац'],
 };
 
 Future<void> main() async {
@@ -61,6 +61,8 @@ String greeting() {
 String nameOf(String p) => p.split('/').last.replaceFirst(RegExp(r'\.[^.]+$'), '');
 String fmtTime(int sec) => '${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')}';
 final _uuidRe = RegExp(r'^[0-9a-fA-F_\-]{12,}$');
+final _ytIdRe = RegExp(r'^[a-zA-Z0-9_-]{11}$');
+String _safe(String id) => id.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
 
 class TrackMeta {
   final String title, artist, album;
@@ -158,26 +160,16 @@ Future<Map<String, TrackMeta>> readMetas(List<String> list) =>
     });
 
 class OnlineTrack {
-  final String id, title, artist, album, cover, audioUrl;
+  final String id, title, artist, cover;
   final int durationSec;
-  const OnlineTrack(this.id, this.title, this.artist, this.album, this.cover,
-      this.audioUrl, this.durationSec);
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'title': title,
-        'artist': artist,
-        'album': album,
-        'cover': cover,
-        'audioUrl': audioUrl,
-        'd': durationSec,
-      };
+  const OnlineTrack(this.id, this.title, this.artist, this.cover, this.durationSec);
+  Map<String, dynamic> toJson() =>
+      {'id': id, 'title': title, 'artist': artist, 'cover': cover, 'd': durationSec};
   factory OnlineTrack.fromJson(Map m) => OnlineTrack(
         '${m['id']}',
         '${m['title']}',
         '${m['artist']}',
-        '${m['album'] ?? ''}',
         '${m['cover'] ?? ''}',
-        '${m['audioUrl'] ?? ''}',
         m['d'] as int? ?? 0,
       );
 }
@@ -201,6 +193,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   Set<String> hidden = {};
   Map<String, String> mood = {};
   Map<String, int> taste = {};
+  Map<String, Map<String, String>> edits = {};
+
+  String serverUrl = 'http://192.168.1.145:8000';
 
   String currentMood = '';
   List<String> playQueue = [];
@@ -253,16 +248,36 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     recent = List<String>.from(s['recent'] ?? []);
     mood = Map<String, String>.from(s['mood'] ?? {});
     currentMood = s['currentMood'] ?? '';
+    serverUrl = s['serverUrl'] ?? 'http://192.168.1.145:8000';
     taste = {};
     if (s['taste'] is Map) {
       (s['taste'] as Map).forEach((k, v) {
         taste['$k'] = int.tryParse('$v') ?? 1;
       });
     }
+    edits = {};
+    if (s['edits'] is Map) {
+      (s['edits'] as Map).forEach((k, v) {
+        if (v is Map) {
+          edits['$k'] = {for (final e in v.entries) '${e.key}': '${e.value}'};
+        }
+      });
+    }
     try {
       final yc = jsonDecode(await cacheFile.readAsString()) as Map;
       onlineCache = {for (final e in yc.entries) e.key: OnlineTrack.fromJson(e.value)};
     } catch (_) {}
+
+    // Очистка старых треков от Deezer/Audius (проверяем, что id — YouTube-подобный)
+    onlineCache.removeWhere((k, _) => !_ytIdRe.hasMatch(k));
+    bool validId(String id) {
+      if (!id.startsWith('on:')) return true;
+      return _ytIdRe.hasMatch(id.substring(3));
+    }
+    recent = recent.where(validId).toList();
+    likes = likes.where(validId).toSet();
+    hidden = hidden.where(validId).toSet();
+
     await scan();
     if (mounted) setState(() => ready = true);
 
@@ -297,6 +312,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       'mood': mood,
       'currentMood': currentMood,
       'taste': taste,
+      'serverUrl': serverUrl,
+      'edits': edits,
     });
     saving = saving.then((_) => state.writeAsString(data)).then((_) {}).catchError((_) {});
     final yc = jsonEncode({for (final e in onlineCache.entries) e.key: e.value.toJson()});
@@ -316,7 +333,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       metas = data;
       artCache.clear();
       songs = paths
-        ..sort((a, b) => _fileTitle(a).toLowerCase().compareTo(_fileTitle(b).toLowerCase()));
+        ..sort((a, b) => titleOf(a).toLowerCase().compareTo(titleOf(b).toLowerCase()));
       for (final e in data.entries) {
         final art = e.value.art;
         if (art != null && !File('${e.key}.jpg').existsSync()) artCache[e.key] = MemoryImage(art);
@@ -328,9 +345,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   Future<void> enrichLocalCovers() async {
     for (final p in songs) {
       if (File('$p.jpg').existsSync()) continue;
-      final title = _fileTitle(p);
-      final artist = _fileArtist(p);
-      if (title == 'Без названия') continue;
+      final title = titleOf(p);
+      final artist = artistOf(p);
+      if (title == 'Без названия' || title == 'Трек') continue;
       try {
         final cover = await fetchCoverBytes('$artist $title');
         if (cover != null && cover.isNotEmpty) {
@@ -374,13 +391,24 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   }
 
   String titleOf(String id) {
+    final e = edits[id];
+    if (e != null && (e['title'] ?? '').isNotEmpty) return e['title']!;
     if (isOnline(id)) return onlineCache[id.substring(3)]?.title ?? 'Трек';
     return _fileTitle(id);
   }
 
   String artistOf(String id) {
+    final e = edits[id];
+    if (e != null && (e['artist'] ?? '').isNotEmpty) return e['artist']!;
     if (isOnline(id)) return onlineCache[id.substring(3)]?.artist ?? 'Артист';
     return _fileArtist(id);
+  }
+
+  String moodOf(String id) {
+    final e = edits[id];
+    if (e != null && (e['mood'] ?? '').isNotEmpty) return e['mood']!;
+    if (!isOnline(id)) return mood[id] ?? '';
+    return '';
   }
 
   int durationOf(String id) {
@@ -393,7 +421,11 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     return null;
   }
 
+  File _customCoverFile(String id) => File('${dir.path}/cover_${_safe(id)}.jpg');
+
   ImageProvider? artOf(String id) {
+    final custom = _customCoverFile(id);
+    if (custom.existsSync()) return FileImage(custom);
     if (isOnline(id)) {
       final u = coverUrlOf(id);
       return u == null || u.isEmpty ? null : NetworkImage(u);
@@ -422,10 +454,10 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     );
   }
 
-  Future<dynamic> _httpJson(String host, String path) async {
-    final c = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+  Future<dynamic> _httpJson(String url) async {
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
-      final req = await c.getUrl(Uri.https(host, path));
+      final req = await c.getUrl(Uri.parse(url));
       req.headers.set('User-Agent', 'Mozilla/5.0');
       final res = await req.close();
       if (res.statusCode != 200) throw Exception('http ${res.statusCode}');
@@ -454,201 +486,40 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
 
   Future<Uint8List?> fetchCoverBytes(String q) async {
     try {
-      final j = await _httpJson('api.deezer.com', '/search?q=${Uri.encodeQueryComponent(q)}&limit=1');
+      final j = await _httpJson('https://api.deezer.com/search?q=${Uri.encodeQueryComponent(q)}&limit=1');
       final data = j['data'] as List?;
       if (data != null && data.isNotEmpty) {
         final cover = data.first['album']?['cover_big'] as String?;
         if (cover != null && cover.isNotEmpty) return await _httpBytes(cover);
       }
     } catch (_) {}
-    try {
-      final j = await _httpJson('sportify.xcasper.space',
-          '/api/search?q=${Uri.encodeQueryComponent(q)}&type=track&limit=1');
-      final list = _extractList(j);
-      if (list.isNotEmpty) {
-        final cover = _extractCover(list.first);
-        if (cover.isNotEmpty) return await _httpBytes(cover);
-      }
-    } catch (_) {}
     return null;
   }
 
-  List<dynamic> _extractList(dynamic j) {
-    if (j is List) return j;
-    if (j is! Map) return [];
-    for (final key in ['track', 'tracks', 'data', 'results', 'items']) {
-      final v = j[key];
-      if (v is List) return v;
-      if (v is Map && v['items'] is List) return v['items'];
-    }
-    return [];
-  }
-
-  String _extractCover(dynamic it) {
-    if (it is! Map) return '';
-    final images = it['album'] is Map ? it['album']['images'] : it['images'];
-    if (images is List && images.isNotEmpty) {
-      String best = '';
-      int bestW = -1;
-      for (final im in images) {
-        if (im is Map) {
-          final w = (im['width'] as num?)?.toInt() ?? 0;
-          final u = '${im['url'] ?? ''}';
-          if (u.isNotEmpty && w >= bestW) {
-            bestW = w;
-            best = u;
-          }
-        }
-      }
-      if (best.isNotEmpty) return best;
-    }
-    for (final key in ['cover_big', 'cover_medium', 'cover', 'thumbnail', 'image']) {
-      final v = it[key] ?? (it['album'] is Map ? it['album'][key] : null);
-      if (v is String && v.isNotEmpty) return v;
-    }
-    return '';
-  }
-
-  String _extractArtist(dynamic it) {
-    if (it is! Map) return 'Артист';
-    if (it['artists'] is List && (it['artists'] as List).isNotEmpty) {
-      return (it['artists'] as List)
-          .map((a) => a is Map ? '${a['name'] ?? ''}' : '$a')
-          .where((s) => s.isNotEmpty)
-          .join(', ');
-    }
-    if (it['artist'] is Map) return '${it['artist']['name'] ?? 'Артист'}';
-    return '${it['artist'] ?? it['artist_name'] ?? it['author'] ?? 'Артист'}';
-  }
-
-  Future<OnlineTrack?> _resolvePreview(String artist, String title, String cover, int dur) async {
-    try {
-      final q = Uri.encodeQueryComponent('$artist $title');
-      final j = await _httpJson('api.deezer.com', '/search?q=$q&limit=1');
-      final data = j['data'] as List?;
-      if (data != null && data.isNotEmpty) {
-        final d = data.first;
-        final prev = '${d['preview'] ?? ''}';
-        if (prev.isNotEmpty) {
-          final c = (d['album']?['cover_big'] ?? cover) as String;
-          final dur2 = (d['duration'] as num?)?.toInt() ?? dur;
-          return OnlineTrack('dz_${d['id']}', title, artist, '', c, prev, dur2);
-        }
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  Future<List<OnlineTrack>> searchSportify(String query, {int limit = 15}) async {
+  Future<List<OnlineTrack>> searchServer(String query, {int limit = 20}) async {
     final out = <OnlineTrack>[];
-    final seen = <String>{};
     try {
       final j = await _httpJson(
-          'sportify.xcasper.space',
-          '/api/search?q=${Uri.encodeQueryComponent(query)}&type=track&limit=$limit');
-      final list = _extractList(j);
-      for (final it in list) {
+          '$serverUrl/search?q=${Uri.encodeQueryComponent(query)}&limit=$limit');
+      final items = (j['items'] as List?) ?? [];
+      for (final it in items) {
         if (it is! Map) continue;
-        final title = '${it['name'] ?? it['title'] ?? ''}'.trim();
-        final artist = _extractArtist(it);
-        if (title.isEmpty) continue;
-        final rawId = '${it['id'] ?? it['uri'] ?? '$artist-$title'}';
-        final id = onlineId(rawId);
-        if (!seen.add(id)) continue;
-        final cover = _extractCover(it);
-        final dur = ((it['duration_ms'] as num?)?.toInt() ?? 0) ~/ 1000;
-        var audio = '${it['preview_url'] ?? it['preview'] ?? ''}';
-        OnlineTrack track = OnlineTrack(
-          rawId,
-          title,
-          artist,
-          '${it['album'] is Map ? it['album']['name'] : it['album'] ?? ''}',
-          cover,
-          audio,
+        final vid = '${it['id'] ?? ''}'.trim();
+        if (!_ytIdRe.hasMatch(vid)) continue;
+        final dur = int.tryParse('${it['duration'] ?? 0}') ?? 0;
+        if (dur > 0 && (dur < 20 || dur > 1200)) continue;
+        final t = OnlineTrack(
+          vid,
+          '${it['title'] ?? ''}',
+          '${it['artist'] ?? 'YouTube'}',
+          '${it['thumb'] ?? 'https://i.ytimg.com/vi/$vid/hqdefault.jpg'}',
           dur,
         );
-        if (audio.isEmpty) {
-          final res = await _resolvePreview(artist, title, cover, dur);
-          if (res != null) {
-            track = OnlineTrack(
-              rawId,
-              title,
-              artist,
-              '${it['album'] is Map ? it['album']['name'] : it['album'] ?? ''}',
-              res.cover.isNotEmpty ? res.cover : cover,
-              res.audioUrl,
-              res.durationSec,
-            );
-          }
-        }
-        if (track.audioUrl.isEmpty) continue;
-        out.add(track);
-        onlineCache[rawId] = track;
-        if (out.length >= limit) break;
-      }
-    } catch (_) {}
-    return out;
-  }
-
-  Future<List<OnlineTrack>> searchDeezer(String query, {int limit = 15}) async {
-    final out = <OnlineTrack>[];
-    try {
-      final j = await _httpJson(
-          'api.deezer.com', '/search?q=${Uri.encodeQueryComponent(query)}&limit=$limit');
-      final list = (j['data'] as List?) ?? [];
-      for (final it in list) {
-        final prev = '${it['preview'] ?? ''}';
-        if (prev.isEmpty) continue;
-        final rawId = 'dz_${it['id']}';
-        final t = OnlineTrack(
-          rawId,
-          '${it['title'] ?? ''}',
-          '${it['artist']?['name'] ?? 'Артист'}',
-          '${it['album']?['title'] ?? ''}',
-          '${it['album']?['cover_big'] ?? ''}',
-          prev,
-          (it['duration'] as num?)?.toInt() ?? 0,
-        );
         out.add(t);
-        onlineCache[rawId] = t;
+        onlineCache[vid] = t;
       }
-    } catch (_) {}
-    return out;
-  }
-
-  Future<List<OnlineTrack>> searchAudius(String query, {int limit = 10}) async {
-    final out = <OnlineTrack>[];
-    try {
-      final j = await _httpJson(
-          'discoveryprovider.audius.co',
-          '/v1/tracks/search?query=${Uri.encodeQueryComponent(query)}&app_name=Volna&limit=$limit');
-      final list = (j['data'] as List?) ?? [];
-      for (final it in list) {
-        final rawId = 'au_${it['id']}';
-        final title = '${it['title'] ?? ''}';
-        final artist = '${it['user']?['name'] ?? 'Audius'}';
-        final cover = '${it['artwork']?['480x480'] ?? it['artwork']?['150x150'] ?? ''}';
-        final url = 'https://discoveryprovider.audius.co/v1/tracks/${it['id']}/stream?app_name=Volna';
-        final dur = (it['duration'] as num?)?.toInt() ?? 0;
-        final t = OnlineTrack(rawId, title, artist, '', cover, url, dur);
-        out.add(t);
-        onlineCache[rawId] = t;
-      }
-    } catch (_) {}
-    return out;
-  }
-
-  Future<List<OnlineTrack>> searchAll(String query, {int limit = 20}) async {
-    final s1 = await searchSportify(query, limit: limit);
-    if (s1.length >= limit) return s1.take(limit).toList();
-    final s2 = await searchDeezer(query, limit: limit);
-    final s3 = await searchAudius(query, limit: limit);
-    final seen = <String>{};
-    final out = <OnlineTrack>[];
-    for (final t in [...s1, ...s2, ...s3]) {
-      final k = '${norm(t.title)}|${norm(t.artist)}';
-      if (seen.add(k)) out.add(t);
-      if (out.length >= limit) break;
+    } catch (e) {
+      say('Сервер недоступен: $e');
     }
     return out;
   }
@@ -656,13 +527,14 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   Future<AudioSource> sourceFor(String id) async {
     if (isOnline(id)) {
       final t = onlineCache[id.substring(3)];
-      if (t == null || t.audioUrl.isEmpty) throw Exception('нет ссылки');
+      if (t == null) throw Exception('нет данных');
       return AudioSource.uri(
-        Uri.parse(t.audioUrl),
+        Uri.parse('$serverUrl/audio?id=${t.id}'),
+        headers: const {'User-Agent': 'Mozilla/5.0'},
         tag: MediaItem(
           id: id,
-          title: t.title,
-          artist: t.artist,
+          title: titleOf(id),
+          artist: artistOf(id),
           artUri: t.cover.isEmpty ? null : Uri.tryParse(t.cover),
           duration: Duration(seconds: t.durationSec),
         ),
@@ -683,15 +555,10 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
 
   Future<void> setQueueAndPlay(List<String> ids, int startIndex) async {
     if (ids.isEmpty) return;
-    final valid = ids.where((id) {
-      if (isOnline(id)) return (onlineCache[id.substring(3)]?.audioUrl ?? '').isNotEmpty;
-      return true;
-    }).toList();
-    if (valid.isEmpty) return say('Нет доступных треков');
-    playQueue = valid;
-    playIndex = startIndex.clamp(0, valid.length - 1);
+    playQueue = ids;
+    playIndex = startIndex.clamp(0, ids.length - 1);
     final children = <AudioSource>[];
-    for (final id in valid) {
+    for (final id in ids) {
       try {
         children.add(await sourceFor(id));
       } catch (_) {}
@@ -700,7 +567,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     queue = ConcatenatingAudioSource(children: children, useLazyPreparation: true);
     await player.setAudioSource(queue!, initialIndex: playIndex);
     player.play();
-    _saveRecent(valid[playIndex]);
+    _saveRecent(ids[playIndex]);
     if (mounted) setState(() {});
   }
 
@@ -774,27 +641,30 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     waveActive = true;
     setState(() => busy = true);
     try {
-      final localPool = songs
-          .where((p) {
-            if (hidden.contains(p)) return false;
-            if (tasteWeight(artistOf(p)) <= 0) return false;
-            if (currentMood.isEmpty) return true;
-            if (mood[p] == currentMood) return true;
-            return _detectMood('${titleOf(p)} ${artistOf(p)}') == currentMood;
-          })
-          .toList()
+      final localPool = songs.where((p) {
+        if (hidden.contains(p)) return false;
+        if (tasteWeight(artistOf(p)) <= 0) return false;
+        if (currentMood.isEmpty) return true;
+        if (moodOf(p) == currentMood) return true;
+        return _detectMood('${titleOf(p)} ${artistOf(p)}') == currentMood;
+      }).toList()
         ..sort((a, b) => tasteWeight(artistOf(b)).compareTo(tasteWeight(artistOf(a))));
 
       final onlinePool = <OnlineTrack>[];
       final queries = moodQueries[currentMood] ?? ['top hits', 'popular music'];
       for (final q in queries.take(2)) {
-        onlinePool.addAll(await searchAll(q, limit: 10));
+        onlinePool.addAll(await searchServer(q, limit: 10));
       }
 
+      final tags = moodTags[currentMood];
       final filteredOnline = onlinePool.where((t) {
         final id = onlineId(t.id);
         if (hidden.contains(id)) return false;
         if (tasteWeight(t.artist) <= 0) return false;
+        if (tags != null) {
+          final text = '${t.title} ${t.artist}'.toLowerCase();
+          if (!tags.any(text.contains)) return false;
+        }
         return true;
       }).toList();
 
@@ -806,10 +676,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       for (final x in ids) {
         if (!uniq.contains(x)) uniq.add(x);
       }
-      if (uniq.isEmpty) {
-        say('Ничего не нашли для настроения');
-        return;
-      }
+      if (uniq.isEmpty) return say('Ничего не нашли для настроения');
       await setQueueAndPlay(uniq, 0);
     } catch (e) {
       say('Волна: $e');
@@ -823,7 +690,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     try {
       final queries = moodQueries[currentMood] ?? ['top hits', 'popular music'];
       final q = queries[Random().nextInt(queries.length)];
-      final more = await searchAll(q, limit: 8);
+      final more = await searchServer(q, limit: 8);
       final ids = more.map((t) => onlineId(t.id)).where((id) => !playQueue.contains(id)).toList();
       if (ids.isEmpty) return;
       playQueue.addAll(ids.take(5));
@@ -843,8 +710,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       final artist = artistOf(id);
       final title = titleOf(id);
       final pool = <OnlineTrack>[];
-      pool.addAll(await searchAll('$artist similar', limit: 10));
-      pool.addAll(await searchAll('$title $artist', limit: 8));
+      pool.addAll(await searchServer('$artist similar songs', limit: 10));
+      pool.addAll(await searchServer('$title $artist', limit: 8));
       final local = songs
           .where((p) =>
               !hidden.contains(p) &&
@@ -854,7 +721,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       final ids = <String>[
         ...local.take(5),
         ...pool
-            .where((t) => t.id != id && tasteWeight(t.artist) > 0)
+            .where((t) => onlineId(t.id) != id && tasteWeight(t.artist) > 0)
             .map((t) => onlineId(t.id)),
       ];
       final uniq = <String>[];
@@ -897,15 +764,20 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
 
   Future<void> downloadTrack(String id) async {
     if (!isOnline(id)) return say('Уже сохранён офлайн');
-    final t = onlineCache[id.substring(3)];
-    if (t == null || t.audioUrl.isEmpty) return say('Нет ссылки для скачивания');
+    final vid = id.substring(3);
+    final t = onlineCache[vid];
+    if (t == null) return say('Нет данных о треке');
     say('Скачивание...');
     try {
-      final bytes = await _httpBytes(t.audioUrl);
-      if (bytes == null || bytes.isEmpty) throw Exception('пустой файл');
-      final safe = '${t.artist} - ${t.title}'.replaceAll(RegExp(r'[/\\:*?"<>|]'), ' ');
-      final path = '${dir.path}/$safe.mp3';
-      await File(path).writeAsBytes(bytes);
+      final c = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+      final req = await c.getUrl(Uri.parse('$serverUrl/audio?id=$vid'));
+      final res = await req.close();
+      if (res.statusCode != 200) throw Exception('http ${res.statusCode}');
+      final safe = '${t.artist} - ${t.title} [${t.id}]'.replaceAll(RegExp(r'[/\\:*?"<>|]'), ' ');
+      final path = '${dir.path}/$safe.m4a';
+      final sink = File(path).openWrite();
+      await res.pipe(sink);
+      c.close();
       if (t.cover.isNotEmpty) {
         final img = await _httpBytes(t.cover);
         if (img != null) await File('$path.jpg').writeAsBytes(img);
@@ -1052,6 +924,29 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     );
   }
 
+  void openEditor(String id) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: pill,
+      builder: (_) => TrackEditor(this, id),
+    );
+  }
+
+  Future<void> pickCover(String id) async {
+    final res = await FilePicker.platform.pickFiles(type: FileType.image);
+    if (res?.paths.first == null) return;
+    final src = File(res!.paths.first!);
+    final dst = _customCoverFile(id);
+    try {
+      await src.copy(dst.path);
+      if (mounted) setState(() {});
+      say('Обложка обновлена');
+    } catch (e) {
+      say('Не удалось: $e');
+    }
+  }
+
   Widget row(List<String> list, int i) {
     final id = list[i];
     return ListTile(
@@ -1168,7 +1063,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     final my = ++seq;
     setState(() => busy = true);
     try {
-      final list = await searchAll(q, limit: 25);
+      final list = await searchServer(q, limit: 25);
       if (my != seq || !mounted) return;
       found = list;
     } catch (e) {
@@ -1181,6 +1076,37 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       });
     }
   }
+
+  Widget serverSettings() => Padding(
+      padding: const EdgeInsets.fromLTRB(16, 24, 16, 24),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Text('Сервер', style: TextStyle(color: soft, fontSize: 15)),
+        const SizedBox(height: 8),
+        TextField(
+          controller: TextEditingController(text: serverUrl),
+          style: const TextStyle(fontSize: 14),
+          decoration: InputDecoration(
+              hintText: 'http://192.168.1.145:8000',
+              filled: true,
+              fillColor: pill,
+              border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
+          onSubmitted: (v) {
+            var n = v.trim();
+            if (n.isEmpty) return;
+            if (!n.startsWith('http://') && !n.startsWith('https://')) n = 'http://$n';
+            while (n.endsWith('/')) {
+              n = n.substring(0, n.length - 1);
+            }
+            setState(() => serverUrl = n);
+            save();
+            say('Сохранено: $n');
+          },
+        ),
+        const SizedBox(height: 4),
+        const Text('Нажми Enter, чтобы сохранить. ПК и телефон должны быть в одной Wi-Fi.',
+            style: TextStyle(color: soft, fontSize: 12)),
+      ]));
 
   List<Widget> get page {
     if (tab == 0) {
@@ -1255,7 +1181,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
               busy = false;
             });
           } else {
-            debounce = Timer(const Duration(milliseconds: 450), () => searchOnline());
+            debounce = Timer(const Duration(milliseconds: 500), () => searchOnline());
           }
         }, (_) => searchOnline()),
         if (busy) const Padding(padding: EdgeInsets.all(16), child: LinearProgressIndicator()),
@@ -1350,6 +1276,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                 save();
               }),
         ),
+      serverSettings(),
     ];
   }
 
@@ -1457,6 +1384,145 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   }
 }
 
+/* ================== РЕДАКТОР ТРЕКА ================== */
+
+class TrackEditor extends StatefulWidget {
+  final _HomeState home;
+  final String id;
+  const TrackEditor(this.home, this.id, {super.key});
+  @override
+  State<TrackEditor> createState() => _TrackEditorState();
+}
+
+class _TrackEditorState extends State<TrackEditor> {
+  late TextEditingController titleCtrl;
+  late TextEditingController artistCtrl;
+  String mood = '';
+
+  @override
+  void initState() {
+    super.initState();
+    titleCtrl = TextEditingController(text: widget.home.titleOf(widget.id));
+    artistCtrl = TextEditingController(text: widget.home.artistOf(widget.id));
+    mood = widget.home.moodOf(widget.id);
+  }
+
+  @override
+  void dispose() {
+    titleCtrl.dispose();
+    artistCtrl.dispose();
+    super.dispose();
+  }
+
+  void save() {
+    widget.home.edits[widget.id] = {
+      'title': titleCtrl.text.trim(),
+      'artist': artistCtrl.text.trim(),
+      'mood': mood,
+    };
+    widget.home.save();
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final home = widget.home;
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('Редактировать трек',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 16),
+            TextField(
+              controller: titleCtrl,
+              decoration: InputDecoration(
+                  hintText: 'Название',
+                  filled: true,
+                  fillColor: card,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
+              onChanged: (_) => save(),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: artistCtrl,
+              decoration: InputDecoration(
+                  hintText: 'Артист',
+                  filled: true,
+                  fillColor: card,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
+              onChanged: (_) => save(),
+            ),
+            const SizedBox(height: 16),
+            const Text('Настроение', style: TextStyle(color: soft, fontSize: 13)),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              for (final m in moodLabels.entries)
+                ChoiceChip(
+                  label: Text(m.value),
+                  selected: mood == m.key,
+                  showCheckmark: false,
+                  selectedColor: Colors.white,
+                  backgroundColor: card,
+                  labelStyle: TextStyle(color: mood == m.key ? Colors.black : Colors.white),
+                  shape: const StadiumBorder(),
+                  onSelected: (_) {
+                    setState(() => mood = m.key);
+                    save();
+                  },
+                ),
+            ]),
+            const SizedBox(height: 20),
+            const Text('Обложка', style: TextStyle(color: soft, fontSize: 13)),
+            const SizedBox(height: 8),
+            Row(children: [
+              home.cover(widget.id, 72),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextButton.icon(
+                  onPressed: () async {
+                    await home.pickCover(widget.id);
+                    if (mounted) setState(() {});
+                  },
+                  icon: const Icon(Icons.image_rounded, size: 18),
+                  label: const Text('Выбрать из файлов'),
+                ),
+              ),
+            ]),
+            const SizedBox(height: 8),
+            Row(children: [
+              Expanded(
+                child: TextButton(
+                  onPressed: () {
+                    final f = home._customCoverFile(widget.id);
+                    if (f.existsSync()) f.deleteSync();
+                    if (mounted) setState(() {});
+                    home.say('Обложка сброшена');
+                  },
+                  child: const Text('Сбросить обложку', style: TextStyle(color: soft)),
+                ),
+              ),
+            ]),
+            const SizedBox(height: 16),
+            Center(
+              child: TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Готово', style: TextStyle(fontSize: 16)),
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+/* ================== ПОЛНЫЙ ПЛЕЕР ================== */
+
 class PlayerPage extends StatefulWidget {
   final _HomeState home;
   const PlayerPage(this.home, {super.key});
@@ -1466,7 +1532,8 @@ class PlayerPage extends StatefulWidget {
 
 class _PlayerPageState extends State<PlayerPage> {
   final subs = <StreamSubscription>[];
-  double _drag = 0;
+  final _drag = ValueNotifier<double>(0.0);
+  double? _seekDrag;
 
   @override
   void initState() {
@@ -1484,6 +1551,7 @@ class _PlayerPageState extends State<PlayerPage> {
     for (final s in subs) {
       s.cancel();
     }
+    _drag.dispose();
     super.dispose();
   }
 
@@ -1510,247 +1578,270 @@ class _PlayerPageState extends State<PlayerPage> {
     final total = p.duration?.inMilliseconds ?? 0;
     final pos = p.position.inMilliseconds;
     final at = total == 0 ? 0.0 : (pos / total).clamp(0.0, 1.0);
+    final shownPos = _seekDrag != null ? (_seekDrag! * total).round() : pos;
     final nextId =
         home.playIndex + 1 < home.playQueue.length ? home.playQueue[home.playIndex + 1] : null;
 
     return Scaffold(
       backgroundColor: Colors.black,
-      body: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onVerticalDragUpdate: (d) {
-          if (d.delta.dy > 0 || _drag > 0) {
-            setState(() => _drag = (_drag + d.delta.dy).clamp(0.0, 400.0));
-          }
-        },
-        onVerticalDragEnd: (d) {
-          if (_drag > 120 || (d.primaryVelocity ?? 0) > 500) {
-            Navigator.pop(context);
-          } else {
-            setState(() => _drag = 0);
-          }
-        },
-        onVerticalDragCancel: () => setState(() => _drag = 0),
-        child: Transform.translate(
-          offset: Offset(0, _drag),
-          child: Stack(fit: StackFit.expand, children: [
-            if (art != null)
-              ImageFiltered(
-                imageFilter: ui.ImageFilter.blur(sigmaX: 70, sigmaY: 70),
-                child: Transform.scale(
-                    scale: 1.4,
-                    child: Image(
-                        image: art,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => Container(
-                            color: Color.lerp(
-                                Colors.black, HSLColor.fromAHSL(1, hue, .5, .3).toColor(), .6)))),
-              )
-            else
-              DecoratedBox(
+      body: Stack(fit: StackFit.expand, children: [
+        RepaintBoundary(
+          child: art != null
+              ? ImageFiltered(
+                  imageFilter: ui.ImageFilter.blur(sigmaX: 38, sigmaY: 38),
+                  child: Transform.scale(
+                      scale: 1.35,
+                      child: Image(
+                          image: art,
+                          fit: BoxFit.cover,
+                          gaplessPlayback: true,
+                          errorBuilder: (_, __, ___) => Container(
+                              color: Color.lerp(Colors.black,
+                                  HSLColor.fromAHSL(1, hue, .5, .3).toColor(), .6)))),
+                )
+              : DecoratedBox(
                   decoration: BoxDecoration(
                       gradient: RadialGradient(
                           center: Alignment.topCenter,
                           radius: 1.2,
                           colors: [
-                    HSLColor.fromAHSL(1, hue, .5, .35).toColor(),
-                    Colors.black
-                  ]))),
-            DecoratedBox(
-                decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                  Colors.black.withValues(alpha: .35),
-                  Colors.black.withValues(alpha: .7),
-                  Colors.black,
-                ]))),
-            SafeArea(
-                child: Column(children: [
-              Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                  child: Row(children: [
-                    _circle(Icons.keyboard_arrow_down_rounded, () => Navigator.pop(context)),
-                    const Spacer(),
-                    Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                        decoration: BoxDecoration(
-                            color: Colors.black38, borderRadius: BorderRadius.circular(20)),
-                        child: Row(mainAxisSize: MainAxisSize.min, children: [
-                          const Icon(Icons.music_note_rounded, size: 16, color: soft),
-                          const SizedBox(width: 6),
-                          Text('Плейлист ${home.playQueue.length}',
-                              style: const TextStyle(color: soft, fontSize: 14)),
-                        ])),
-                    const Spacer(),
-                    _circle(Icons.more_vert_rounded, () => home.openTrackSheet(id)),
-                  ])),
-              const SizedBox(height: 16),
-              Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 26),
-                  child: AspectRatio(
-                      aspectRatio: 1,
-                      child: ClipRRect(
-                          borderRadius: BorderRadius.circular(26),
-                          child: art != null
-                              ? Image(
-                                  image: art,
-                                  fit: BoxFit.cover,
-                                  errorBuilder: (_, __, ___) => home.cover(id, 300))
-                              : home.cover(id, MediaQuery.sizeOf(context).width - 52)))),
-              const Spacer(),
-              Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 24),
-                  child: Text(home.titleOf(id),
-                      maxLines: 2,
-                      textAlign: TextAlign.center,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 27, fontWeight: FontWeight.w800))),
-              const SizedBox(height: 8),
-              Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                ClipOval(
-                    child: SizedBox(
-                        width: 24,
-                        height: 24,
-                        child: art != null
-                            ? Image(image: art, fit: BoxFit.cover)
-                            : Container(color: pill))),
-                const SizedBox(width: 8),
-                Text(home.artistOf(id), style: const TextStyle(color: soft, fontSize: 15)),
-              ]),
-              const SizedBox(height: 16),
-              Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: SliderTheme(
-                      data: SliderTheme.of(context).copyWith(
-                          trackHeight: 2.5,
-                          activeTrackColor: Colors.white,
-                          inactiveTrackColor: Colors.white24,
-                          thumbColor: Colors.white,
-                          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
-                          overlayShape: const RoundSliderOverlayShape(overlayRadius: 12)),
-                      child: Slider(
-                          value: at,
-                          onChanged: (v) {
-                            final ms = (v * total).round();
-                            p.seek(Duration(milliseconds: ms));
-                          }))),
-              Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 24),
-                  child: Row(children: [
-                    Text(fmtTime(pos ~/ 1000), style: const TextStyle(color: soft, fontSize: 13)),
-                    const Spacer(),
-                    if (nextId != null)
-                      GestureDetector(
-                        onTap: () => home.jumpTo(home.playIndex + 1),
-                        child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                            decoration: BoxDecoration(
-                                color: pill, borderRadius: BorderRadius.circular(18)),
-                            child: Row(mainAxisSize: MainAxisSize.min, children: [
-                              home.cover(nextId, 20),
-                              const SizedBox(width: 8),
-                              ConstrainedBox(
-                                  constraints: const BoxConstraints(maxWidth: 160),
-                                  child: Text('Далее: ${home.titleOf(nextId)}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(fontSize: 13, color: Colors.white70))),
-                            ])),
-                      ),
-                    const Spacer(),
-                    Text(fmtTime(total ~/ 1000), style: const TextStyle(color: soft, fontSize: 13)),
-                  ])),
-              const SizedBox(height: 14),
-              Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 20),
-                  padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-                  decoration: BoxDecoration(color: pill, borderRadius: BorderRadius.circular(36)),
-                  child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-                    IconButton(
-                        icon: Icon(Icons.shuffle_rounded, color: home.shuffle ? Colors.white : soft),
-                        onPressed: () {
-                          home.toggleShuffle();
-                          setState(() {});
-                        }),
-                    IconButton(
-                        iconSize: 32,
-                        icon: const Icon(Icons.skip_previous_rounded, color: Colors.white),
-                        onPressed: () {
-                          if (home.playIndex > 0) home.jumpTo(home.playIndex - 1);
-                        }),
-                    GestureDetector(
-                        onTap: home.togglePlay,
-                        child: SizedBox(
-                            width: 54,
-                            height: 54,
-                            child: Center(child: Morph(p.playing, Colors.white, size: 38)))),
-                    IconButton(
-                        iconSize: 32,
-                        icon: const Icon(Icons.skip_next_rounded, color: Colors.white),
-                        onPressed: () {
-                          if (home.playIndex + 1 < home.playQueue.length) {
-                            home.jumpTo(home.playIndex + 1);
-                          }
-                        }),
-                    IconButton(
-                        icon: Icon(Icons.repeat_rounded, color: home.repeat ? Colors.white : soft),
-                        onPressed: () {
-                          home.toggleRepeat();
-                          setState(() {});
-                        }),
-                  ])),
-              const SizedBox(height: 14),
-              Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
-                  child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                    Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        height: 46,
-                        decoration:
-                            BoxDecoration(color: pill, borderRadius: BorderRadius.circular(23)),
-                        child: Row(mainAxisSize: MainAxisSize.min, children: [
-                          IconButton(
-                              icon: const Icon(Icons.add_rounded),
-                              onPressed: () {
-                                home.addNext(id);
-                                setState(() {});
-                              }),
-                          IconButton(
-                              icon: Line('broken', fill: home.hidden.contains(id)),
-                              onPressed: () {
-                                home.react(false, id);
-                                Navigator.pop(context);
-                                if (home.playIndex + 1 < home.playQueue.length) {
-                                  home.jumpTo(home.playIndex + 1);
-                                }
-                              }),
-                          IconButton(
-                              icon: const Icon(Icons.download_rounded),
-                              onPressed: () => home.downloadTrack(id)),
-                        ])),
-                    Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        height: 46,
-                        decoration:
-                            BoxDecoration(color: pill, borderRadius: BorderRadius.circular(23)),
-                        child: Row(mainAxisSize: MainAxisSize.min, children: [
-                          IconButton(
-                              icon: const Text('T',
-                                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
-                              onPressed: () => home.say('Тексты песен скоро')),
-                          IconButton(
-                              icon: const Icon(Icons.tune_rounded), onPressed: home.sleepMenu),
-                        ])),
-                  ])),
-              const SizedBox(height: 12),
-            ])),
-          ]),
+                        HSLColor.fromAHSL(1, hue, .5, .35).toColor(),
+                        Colors.black
+                      ]))),
         ),
-      ),
+        DecoratedBox(
+            decoration: BoxDecoration(
+                gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+              Colors.black.withValues(alpha: .35),
+              Colors.black.withValues(alpha: .7),
+              Colors.black,
+            ]))),
+        ValueListenableBuilder<double>(
+          valueListenable: _drag,
+          builder: (_, dy, child) => Transform.translate(
+            offset: Offset(0, dy),
+            child: child,
+          ),
+          child: SafeArea(
+              child: Column(children: [
+            GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onVerticalDragUpdate: (d) {
+                if (d.delta.dy > 0 || _drag.value > 0) {
+                  _drag.value = (_drag.value + d.delta.dy).clamp(0.0, 400.0);
+                }
+              },
+              onVerticalDragEnd: (d) {
+                if (_drag.value > 120 || (d.primaryVelocity ?? 0) > 500) {
+                  Navigator.pop(context);
+                } else {
+                  _drag.value = 0.0;
+                }
+              },
+              onVerticalDragCancel: () => _drag.value = 0.0,
+              child: Column(children: [
+                Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                    child: Row(children: [
+                      _circle(Icons.keyboard_arrow_down_rounded, () => Navigator.pop(context)),
+                      const Spacer(),
+                      Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                          decoration: BoxDecoration(
+                              color: Colors.black38, borderRadius: BorderRadius.circular(20)),
+                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                            const Icon(Icons.music_note_rounded, size: 16, color: soft),
+                            const SizedBox(width: 6),
+                            Text('Плейлист ${home.playQueue.length}',
+                                style: const TextStyle(color: soft, fontSize: 14)),
+                          ])),
+                      const Spacer(),
+                      _circle(Icons.more_vert_rounded, () => home.openTrackSheet(id)),
+                    ])),
+                const SizedBox(height: 16),
+                Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 26),
+                    child: AspectRatio(
+                        aspectRatio: 1,
+                        child: ClipRRect(
+                            borderRadius: BorderRadius.circular(26),
+                            child: art != null
+                                ? Image(
+                                    image: art,
+                                    fit: BoxFit.cover,
+                                    gaplessPlayback: true,
+                                    errorBuilder: (_, __, ___) => home.cover(id, 300))
+                                : home.cover(id, MediaQuery.sizeOf(context).width - 52)))),
+              ]),
+            ),
+            const Spacer(),
+            Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Text(home.titleOf(id),
+                    maxLines: 2,
+                    textAlign: TextAlign.center,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 27, fontWeight: FontWeight.w800))),
+            const SizedBox(height: 8),
+            Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              ClipOval(
+                  child: SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: art != null
+                          ? Image(image: art, fit: BoxFit.cover, gaplessPlayback: true)
+                          : Container(color: pill))),
+              const SizedBox(width: 8),
+              Text(home.artistOf(id), style: const TextStyle(color: soft, fontSize: 15)),
+            ]),
+            const SizedBox(height: 16),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: SizedBox(
+                height: 44,
+                child: SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 4,
+                    activeTrackColor: Colors.white,
+                    inactiveTrackColor: Colors.white24,
+                    thumbColor: Colors.white,
+                    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
+                    overlayShape: const RoundSliderOverlayShape(overlayRadius: 20),
+                  ),
+                  child: Slider(
+                    value: (_seekDrag ?? at).clamp(0.0, 1.0),
+                    onChanged: total == 0 ? null : (v) => setState(() => _seekDrag = v),
+                    onChangeEnd: total == 0
+                        ? null
+                        : (v) async {
+                            final ms = (v * total).round();
+                            setState(() => _seekDrag = null);
+                            await p.seek(Duration(milliseconds: ms));
+                          },
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Row(children: [
+                  Text(fmtTime(shownPos ~/ 1000), style: const TextStyle(color: soft, fontSize: 13)),
+                  const Spacer(),
+                  if (nextId != null)
+                    GestureDetector(
+                      onTap: () => home.jumpTo(home.playIndex + 1),
+                      child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          decoration: BoxDecoration(
+                              color: pill, borderRadius: BorderRadius.circular(18)),
+                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                            home.cover(nextId, 20),
+                            const SizedBox(width: 8),
+                            ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 160),
+                                child: Text('Далее: ${home.titleOf(nextId)}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 13, color: Colors.white70))),
+                          ])),
+                    ),
+                  const Spacer(),
+                  Text(fmtTime(total ~/ 1000), style: const TextStyle(color: soft, fontSize: 13)),
+                ])),
+            const SizedBox(height: 14),
+            Container(
+                margin: const EdgeInsets.symmetric(horizontal: 20),
+                padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+                decoration: BoxDecoration(color: pill, borderRadius: BorderRadius.circular(36)),
+                child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                  IconButton(
+                      icon: Icon(Icons.shuffle_rounded, color: home.shuffle ? Colors.white : soft),
+                      onPressed: () {
+                        home.toggleShuffle();
+                        setState(() {});
+                      }),
+                  IconButton(
+                      iconSize: 32,
+                      icon: const Icon(Icons.skip_previous_rounded, color: Colors.white),
+                      onPressed: () {
+                        if (home.playIndex > 0) home.jumpTo(home.playIndex - 1);
+                      }),
+                  GestureDetector(
+                      onTap: home.togglePlay,
+                      child: SizedBox(
+                          width: 54,
+                          height: 54,
+                          child: Center(child: Morph(p.playing, Colors.white, size: 38)))),
+                  IconButton(
+                      iconSize: 32,
+                      icon: const Icon(Icons.skip_next_rounded, color: Colors.white),
+                      onPressed: () {
+                        if (home.playIndex + 1 < home.playQueue.length) {
+                          home.jumpTo(home.playIndex + 1);
+                        }
+                      }),
+                  IconButton(
+                      icon: Icon(Icons.repeat_rounded, color: home.repeat ? Colors.white : soft),
+                      onPressed: () {
+                        home.toggleRepeat();
+                        setState(() {});
+                      }),
+                ])),
+            const SizedBox(height: 14),
+            Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                  Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      height: 46,
+                      decoration:
+                          BoxDecoration(color: pill, borderRadius: BorderRadius.circular(23)),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        IconButton(
+                            icon: const Icon(Icons.add_rounded),
+                            onPressed: () {
+                              home.addNext(id);
+                              setState(() {});
+                            }),
+                        IconButton(
+                            icon: Line('broken', fill: home.hidden.contains(id)),
+                            onPressed: () {
+                              home.react(false, id);
+                              Navigator.pop(context);
+                              if (home.playIndex + 1 < home.playQueue.length) {
+                                home.jumpTo(home.playIndex + 1);
+                              }
+                            }),
+                        IconButton(
+                            icon: const Icon(Icons.download_rounded),
+                            onPressed: () => home.downloadTrack(id)),
+                      ])),
+                  Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      height: 46,
+                      decoration:
+                          BoxDecoration(color: pill, borderRadius: BorderRadius.circular(23)),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        IconButton(
+                            icon: const Text('T',
+                                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
+                            onPressed: () => home.say('Тексты скоро')),
+                        IconButton(
+                            icon: const Icon(Icons.tune_rounded), onPressed: home.sleepMenu),
+                      ])),
+                ])),
+            const SizedBox(height: 12),
+          ])),
+        ),
+      ]),
     );
   }
 }
+
+/* ================== КАРТОЧКА ТРЕКА ================== */
 
 class TrackSheet extends StatefulWidget {
   final _HomeState home;
@@ -1845,6 +1936,13 @@ class _TrackSheetState extends State<TrackSheet> {
               ])),
           const SizedBox(height: 8),
           ListTile(
+              leading: const Icon(Icons.edit_rounded),
+              title: const Text('Редактировать'),
+              onTap: () {
+                Navigator.pop(context);
+                home.openEditor(id);
+              }),
+          ListTile(
               leading: const Icon(Icons.graphic_eq_rounded),
               title: const Text('Вкус по треку'),
               onTap: () {
@@ -1898,6 +1996,8 @@ class _TrackSheetState extends State<TrackSheet> {
     );
   }
 }
+
+/* ================== PAINTERS / WIDGETS ================== */
 
 class Dots extends CustomPainter {
   Dots(this.t);

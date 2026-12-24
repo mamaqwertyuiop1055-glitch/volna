@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 const exts = ['mp3', 'm4a', 'aac', 'wav', 'flac'];
 const card = Color(0xFF141414), pill = Color(0xFF1C1C1E), soft = Color(0xFF8E8E93);
@@ -37,12 +38,8 @@ const moodTags = {
   'aggressive': ['phonk', 'rock', 'metal', 'hard', 'агресс'],
   'calm': ['calm', 'piano', 'relax', 'спокой', 'медитац'],
 };
-const vizLabels = {
-  'lava': 'Лава',
-  'wave': 'Волна',
-  'bars': 'Спектр',
-  'dots': 'Точки',
-};
+const vizLabels = {'lava': 'Лава', 'wave': 'Волна', 'bars': 'Спектр', 'dots': 'Точки'};
+const sourceLabels = {'direct': 'Прямой YouTube', 'server': 'Через ПК', 'local': 'Локально'};
 
 Future<void> main() async {
   await JustAudioBackground.init(
@@ -69,6 +66,8 @@ String fmtTime(int sec) => '${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')
 final _uuidRe = RegExp(r'^[0-9a-fA-F_\-]{12,}$');
 final _ytIdRe = RegExp(r'^[a-zA-Z0-9_-]{11}$');
 String _safe(String id) => id.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
+
+/* ---------- локальные метаданные ---------- */
 
 class TrackMeta {
   final String title, artist, album;
@@ -165,6 +164,8 @@ Future<Map<String, TrackMeta>> readMetas(List<String> list) =>
       return out;
     });
 
+/* ---------- онлайн-трек ---------- */
+
 class OnlineTrack {
   final String id, title, artist, cover;
   final int durationSec;
@@ -180,15 +181,467 @@ class OnlineTrack {
       );
 }
 
+/* ---------- лирика ---------- */
+
+class LyricLine {
+  final Duration time;
+  final String text;
+  const LyricLine(this.time, this.text);
+}
+
+class LyricsService {
+  static Future<List<LyricLine>> fetch(
+      {required String title, required String artist, Duration? duration}) async {
+    if (title.trim().isEmpty || title == 'Без названия') return [];
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      dynamic best;
+      for (final path in [
+        '/api/search?track_name=${Uri.encodeQueryComponent(title)}&artist_name=${Uri.encodeQueryComponent(artist)}',
+        '/api/search?q=${Uri.encodeQueryComponent('$artist $title')}',
+        '/api/search?q=${Uri.encodeQueryComponent(title)}',
+      ]) {
+        try {
+          final req = await c.getUrl(Uri.parse('https://lrclib.net$path'));
+          req.headers.set('User-Agent', 'Volna/1.0');
+          final res = await req.close();
+          if (res.statusCode != 200) continue;
+          final body = await res.transform(utf8.decoder).join();
+          final list = jsonDecode(body);
+          if (list is! List || list.isEmpty) continue;
+          for (final it in list) {
+            if (it is! Map) continue;
+            final synced = '${it['syncedLyrics'] ?? ''}'.trim();
+            if (synced.isEmpty) continue;
+            final d = (it['duration'] as num?)?.toInt() ?? 0;
+            if (duration != null && duration.inSeconds > 0 && (d - duration.inSeconds).abs() <= 3) {
+              best = it;
+              break;
+            }
+            best ??= it;
+          }
+          if (best != null) break;
+        } catch (_) {}
+      }
+      if (best == null) return [];
+      final synced = '${best['syncedLyrics'] ?? ''}'.trim();
+      if (synced.isNotEmpty) return _parseLrc(synced);
+      final plain = '${best['plainLyrics'] ?? ''}'.trim();
+      if (plain.isNotEmpty) {
+        return plain
+            .split('\n')
+            .where((l) => l.trim().isNotEmpty)
+            .map((t) => LyricLine(Duration.zero, t.trim()))
+            .toList();
+      }
+      return [];
+    } catch (_) {
+      return [];
+    } finally {
+      c.close();
+    }
+  }
+
+  static List<LyricLine> _parseLrc(String lrc) {
+    final re = RegExp(r'\[(\d+):(\d+(?:\.\d+)?)\](.*)');
+    final lines = <LyricLine>[];
+    for (final raw in lrc.split('\n')) {
+      final m = re.firstMatch(raw);
+      if (m == null) continue;
+      final min = int.tryParse(m.group(1)!) ?? 0;
+      final sec = double.tryParse(m.group(2)!) ?? 0;
+      final text = (m.group(3) ?? '').trim();
+      if (text.isEmpty) continue;
+      lines.add(LyricLine(Duration(milliseconds: (min * 60000 + sec * 1000).round()), text));
+    }
+    lines.sort((a, b) => a.time.compareTo(b.time));
+    return lines;
+  }
+}
+
+class ShimmerText extends StatefulWidget {
+  final String text;
+  final TextStyle style;
+  const ShimmerText(this.text, this.style, {super.key});
+  @override
+  State<ShimmerText> createState() => _ShimmerTextState();
+}
+
+class _ShimmerTextState extends State<ShimmerText> with SingleTickerProviderStateMixin {
+  late final AnimationController c =
+      AnimationController(vsync: this, duration: const Duration(seconds: 3))..repeat();
+  @override
+  void dispose() {
+    c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: c,
+        builder: (_, __) => ShaderMask(
+          blendMode: BlendMode.srcIn,
+          shaderCallback: (bounds) => LinearGradient(
+            colors: const [Color(0xFFFFFFFF), Color(0xFF8A8A8A), Color(0xFFFFFFFF)],
+            stops: [
+              (c.value - .25).clamp(0.0, 1.0),
+              c.value.clamp(0.0, 1.0),
+              (c.value + .25).clamp(0.0, 1.0),
+            ],
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+          ).createShader(bounds),
+          child: Text(widget.text, style: widget.style),
+        ),
+      );
+}
+
+class LyricsView extends StatefulWidget {
+  final List<LyricLine> lines;
+  final Duration position;
+  final bool hasSync;
+  const LyricsView(
+      {super.key, required this.lines, required this.position, required this.hasSync});
+  @override
+  State<LyricsView> createState() => _LyricsViewState();
+}
+
+class _LyricsViewState extends State<LyricsView> {
+  final _scroll = ScrollController();
+  int _lastIndex = -1;
+
+  int get _current {
+    if (!widget.hasSync) return -1;
+    var idx = 0;
+    for (var i = 0; i < widget.lines.length; i++) {
+      if (widget.lines[i].time <= widget.position) {
+        idx = i;
+      } else {
+        break;
+      }
+    }
+    return idx;
+  }
+
+  @override
+  void didUpdateWidget(covariant LyricsView old) {
+    super.didUpdateWidget(old);
+    if (!widget.hasSync) return;
+    final cur = _current;
+    if (cur != _lastIndex) {
+      _lastIndex = cur;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_scroll.hasClients) return;
+        final target = (cur * 68.0 - 120).clamp(0.0, _scroll.position.maxScrollExtent);
+        _scroll.animateTo(target,
+            duration: const Duration(milliseconds: 420), curve: Curves.easeOutCubic);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.lines.isEmpty) {
+      return const Center(
+          child: Text('Текст не найден', style: TextStyle(color: soft, fontSize: 16)));
+    }
+    if (!widget.hasSync) {
+      return ListView(
+        controller: _scroll,
+        padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 24),
+        children: [
+          for (final l in widget.lines)
+            Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(l.text,
+                    style: const TextStyle(fontSize: 20, height: 1.35, color: Colors.white70))),
+        ],
+      );
+    }
+    final cur = _current;
+    return ListView.builder(
+      controller: _scroll,
+      padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 80),
+      itemCount: widget.lines.length,
+      itemBuilder: (_, i) {
+        final l = widget.lines[i];
+        final isCur = i == cur;
+        final isPast = i < cur;
+        final baseStyle = TextStyle(
+          fontSize: isCur ? 24 : 20,
+          height: 1.35,
+          fontWeight: isCur ? FontWeight.w800 : FontWeight.w500,
+          color: isCur ? Colors.white : (isPast ? Colors.white38 : Colors.white60),
+        );
+        return Padding(
+          padding: EdgeInsets.symmetric(vertical: isCur ? 14 : 10),
+          child: isCur
+              ? ShimmerText(l.text, baseStyle)
+              : AnimatedDefaultTextStyle(
+                  duration: const Duration(milliseconds: 250),
+                  style: baseStyle,
+                  child: Text(l.text),
+                ),
+        );
+      },
+    );
+  }
+}
+
+/* ---------- визуализация ---------- */
+
+class LavaDots extends CustomPainter {
+  LavaDots({required this.t, this.playing = false});
+  final double t;
+  final bool playing;
+
+  static const _blobs = [
+    _MetaBlob(0.42, 0.48, 0.27, 0.18, 0.12, 1, 0.0),
+    _MetaBlob(0.58, 0.52, 0.28, 0.20, 0.15, -1, 1.3),
+    _MetaBlob(0.34, 0.56, 0.22, 0.14, 0.16, 2, 2.1),
+    _MetaBlob(0.66, 0.44, 0.22, 0.16, 0.14, -2, 3.4),
+    _MetaBlob(0.50, 0.50, 0.24, 0.12, 0.18, 1, 4.7),
+  ];
+
+  @override
+  void paint(Canvas c, Size s) {
+    const step = 8.0;
+    final aspect = s.width / s.height;
+
+    for (double y = step / 2; y < s.height; y += step) {
+      for (double x = step / 2; x < s.width; x += step) {
+        final u = x / s.width;
+        final v = y / s.height;
+
+        double field = 0;
+        for (final b in _blobs) {
+          final bx = b.cx + sin(t * b.freq + b.phase) * b.ax;
+          final by = b.cy + cos(t * b.freq * 0.85 + b.phase) * b.ay;
+          final dx = (u - bx) * aspect;
+          final dy = v - by;
+          final d2 = dx * dx + dy * dy + 0.006;
+          field += (b.r * b.r) / d2;
+        }
+        if (field < 0.58) continue;
+        final k = ((field - 0.58) / 1.4).clamp(0.0, 1.0);
+        final r = (playing ? 0.9 : 0.7) + k * (playing ? 2.5 : 2.1);
+        final alpha = (0.18 + k * 0.82).clamp(0.0, 1.0);
+        c.drawCircle(Offset(x, y), r, Paint()..color = Colors.white.withValues(alpha: alpha));
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant LavaDots old) => old.t != t || old.playing != playing;
+}
+
+class _MetaBlob {
+  final double cx, cy, r, ax, ay, freq, phase;
+  const _MetaBlob(this.cx, this.cy, this.r, this.ax, this.ay, this.freq, this.phase);
+}
+
+class Wavy extends CustomPainter {
+  Wavy(this.at, this.phase);
+  final double at;
+  final double? phase;
+
+  @override
+  void paint(Canvas c, Size s) {
+    final mid = s.height / 2, x = s.width * at;
+    final line = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = 4;
+    final rest = Paint()
+      ..color = const Color(0xFF3A3A3C)
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = 4;
+
+    final path = Path()..moveTo(0, mid);
+    for (var v = 0.0; v < x; v += 1.5) {
+      final p = phase;
+      final fade = min((x - v) / 12, (v + 6) / 12).clamp(0.0, 1.0);
+      path.lineTo(v, mid + (p == null ? 0 : 6 * fade * sin((v - p) / 5)));
+    }
+    path.lineTo(x, mid);
+    c.drawPath(path, line);
+    c.drawLine(Offset(x, mid - 10), Offset(x, mid + 10), line);
+    if (x + 8 < s.width) c.drawLine(Offset(x + 8, mid), Offset(s.width, mid), rest);
+  }
+
+  @override
+  bool shouldRepaint(Wavy old) => true;
+}
+
+class VizPainter extends CustomPainter {
+  VizPainter({required this.at, required this.phase, required this.type});
+  final double at;
+  final double? phase;
+  final String type;
+
+  @override
+  void paint(Canvas c, Size s) {
+    if (type == 'lava') {
+      _lava(c, s);
+    } else if (type == 'bars') {
+      _bars(c, s);
+    } else if (type == 'dots') {
+      _dots(c, s);
+    } else {
+      Wavy(at, phase != null ? phase! * 6 : null).paint(c, s);
+    }
+  }
+
+  void _lava(Canvas c, Size s) {
+    const step = 6.0;
+    final t = phase ?? 0;
+    final playing = phase != null;
+    final aspect = s.width / s.height;
+    final blobs = <_MetaBlob>[
+      _MetaBlob(0.15, 0.25, 0.30, 1.1, 0.0, 1, 0.0),
+      _MetaBlob(0.45, 0.45, 0.34, 1.4, 1.1, -1, 1.1),
+      _MetaBlob(0.75, 0.30, 0.26, 0.9, 2.2, 2, 2.2),
+      _MetaBlob(0.30, 0.75, 0.28, 1.2, 3.3, -2, 3.3),
+      _MetaBlob(0.65, 0.80, 0.30, 1.0, 4.4, 1, 4.4),
+    ];
+    for (double y = step / 2; y < s.height; y += step) {
+      for (double x = step / 2; x < s.width; x += step) {
+        final u = x / s.width, v = y / s.height;
+        double field = 0;
+        for (final b in blobs) {
+          final bx = b.cx + (playing ? sin(t * b.ax + b.phase) * 0.18 : 0);
+          final by = b.cy + (playing ? cos(t * b.ay * 0.8 + b.phase) * 0.15 : 0);
+          final dx = (u - bx) * aspect, dy = v - by;
+          field += (b.r * b.r) / (dx * dx + dy * dy + 0.004);
+        }
+        final level = 1.0 - at;
+        final wobble = playing ? sin(u * 14 + t * 2.5) * 0.07 : 0;
+        final filled = v >= (level + wobble);
+        final inner = min(field, 4.0);
+        final alpha = filled ? (0.65 + inner * 0.12).clamp(0.0, 1.0) : (inner * 0.07).clamp(0.0, 0.25);
+        final radius = filled ? 1.4 + min(inner * 0.5, 2.2) : 0.6 + min(inner * 0.3, 1.2);
+        if (alpha < 0.03) continue;
+        c.drawCircle(Offset(x, y), radius, Paint()..color = Colors.white.withValues(alpha: alpha));
+      }
+    }
+  }
+
+  void _bars(Canvas c, Size s) {
+    const count = 42;
+    final t = phase ?? 0;
+    final playing = phase != null;
+    final barW = s.width / count;
+    for (var i = 0; i < count; i++) {
+      final u = i / (count - 1);
+      double h;
+      if (playing) {
+        h = 0.3 + sin(t * 3 + i * 0.4) * 0.25 + sin(t * 5 + i * 0.9) * 0.2 + sin(t * 2 + i * 0.15) * 0.15;
+      } else {
+        h = 0.25;
+      }
+      h = h.clamp(0.08, 1.0);
+      final barH = s.height * h;
+      final filled = u <= at;
+      final paint = Paint()..color = Colors.white.withValues(alpha: filled ? 0.95 : 0.25);
+      c.drawRRect(
+          RRect.fromRectAndRadius(
+              Rect.fromLTWH(i * barW + barW * 0.22, s.height - barH, barW * 0.56, barH),
+              const Radius.circular(2)),
+          paint);
+    }
+  }
+
+  void _dots(Canvas c, Size s) {
+    const step = 8.0;
+    for (double y = step / 2; y < s.height; y += step) {
+      for (double x = step / 2; x < s.width; x += step) {
+        final v = y / s.height;
+        final filled = v >= (1.0 - at);
+        c.drawCircle(Offset(x, y), filled ? 2.2 : 1.2,
+            Paint()..color = Colors.white.withValues(alpha: filled ? 0.9 : 0.18));
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant VizPainter old) =>
+      old.at != at || old.phase != phase || old.type != type;
+}
+
+/* ---------- фон плеера ---------- */
+
+class PlayerBackdrop extends StatelessWidget {
+  const PlayerBackdrop(
+      {super.key, required this.art, required this.hue, this.lava = true, this.lavaT = 0});
+  final ImageProvider? art;
+  final double hue;
+  final bool lava;
+  final double lavaT;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = HSLColor.fromAHSL(1, hue, .55, .45).toColor();
+    return Stack(fit: StackFit.expand, children: [
+      if (art != null)
+        RepaintBoundary(
+          child: ImageFiltered(
+            imageFilter: ui.ImageFilter.blur(sigmaX: 42, sigmaY: 42),
+            child: Transform.scale(
+              scale: 1.35,
+              child: Image(
+                  image: art!,
+                  fit: BoxFit.cover,
+                  gaplessPlayback: true,
+                  errorBuilder: (_, __, ___) => Container(color: Colors.black)),
+            ),
+          ),
+        )
+      else
+        DecoratedBox(
+            decoration: BoxDecoration(
+                gradient: RadialGradient(
+                    center: Alignment.topCenter, radius: 1.2, colors: [accent, Colors.black]))),
+      DecoratedBox(
+          decoration: BoxDecoration(
+              gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+            accent.withValues(alpha: .18),
+            Colors.black.withValues(alpha: .55),
+            Colors.black
+          ],
+                  stops: const [0.0, 0.55, 1.0]))),
+      if (lava)
+        Opacity(
+            opacity: 0.15,
+            child: CustomPaint(painter: LavaDots(t: lavaT, playing: true))),
+    ]);
+  }
+}
+
+/* ---------- Home ---------- */
+
 class Home extends StatefulWidget {
   const Home({super.key});
   @override
   State<Home> createState() => _HomeState();
 }
 
-class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
+class _HomeState extends State<Home> with TickerProviderStateMixin {
   final player = AudioPlayer();
+  final yt = YoutubeExplode();
   late final anim = AnimationController(vsync: this, duration: const Duration(seconds: 4));
+  late final lavaAnim =
+      AnimationController(vsync: this, duration: const Duration(seconds: 12))..repeat();
   late Directory dir;
 
   List<String> songs = [];
@@ -201,15 +654,22 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   Map<String, int> taste = {};
   Map<String, Map<String, String>> edits = {};
 
+  String source = 'direct'; // direct | server | local
   String serverUrl = 'http://192.168.1.145:8000';
   String viz = 'lava';
+  bool warningsHidden = false;
+  String nick = '';
+  bool onboarded = false;
+
+  int listenSeconds = 0;
+  int firstRunMs = 0;
+  final Set<String> nightTracks = {};
 
   String currentMood = '';
   List<String> playQueue = [];
   int playIndex = 0;
   bool waveActive = false;
   bool shuffle = false, repeat = false;
-  ConcatenatingAudioSource? queue;
 
   String query = '';
   String net = '';
@@ -218,7 +678,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   int tab = 0;
   bool busy = false, searched = false, ready = false;
   int seq = 0;
-  Timer? debounce, sleep;
+  Timer? debounce, sleep, listenTimer;
   Future<void> saving = Future.value();
   final subs = <StreamSubscription>[];
   final artCache = <String, ImageProvider?>{};
@@ -233,8 +693,11 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     }
     debounce?.cancel();
     sleep?.cancel();
+    listenTimer?.cancel();
     anim.dispose();
+    lavaAnim.dispose();
     player.dispose();
+    yt.close();
     super.dispose();
   }
 
@@ -255,20 +718,22 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     recent = List<String>.from(s['recent'] ?? []);
     mood = Map<String, String>.from(s['mood'] ?? {});
     currentMood = s['currentMood'] ?? '';
+    source = s['source'] ?? 'direct';
     serverUrl = s['serverUrl'] ?? 'http://192.168.1.145:8000';
     viz = s['viz'] ?? 'lava';
+    warningsHidden = s['warningsHidden'] ?? false;
+    nick = s['nick'] ?? '';
+    onboarded = s['onboarded'] ?? false;
+    listenSeconds = s['listenSeconds'] ?? 0;
+    firstRunMs = s['firstRun'] ?? DateTime.now().millisecondsSinceEpoch;
     taste = {};
     if (s['taste'] is Map) {
-      (s['taste'] as Map).forEach((k, v) {
-        taste['$k'] = int.tryParse('$v') ?? 1;
-      });
+      (s['taste'] as Map).forEach((k, v) => taste['$k'] = int.tryParse('$v') ?? 1);
     }
     edits = {};
     if (s['edits'] is Map) {
       (s['edits'] as Map).forEach((k, v) {
-        if (v is Map) {
-          edits['$k'] = {for (final e in v.entries) '${e.key}': '${e.value}'};
-        }
+        if (v is Map) edits['$k'] = {for (final e in v.entries) '${e.key}': '${e.value}'};
       });
     }
     try {
@@ -292,23 +757,27 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       on ? anim.repeat() : anim.stop();
       if (mounted) setState(() {});
     }));
-    subs.add(player.currentIndexStream.listen((i) {
-      if (i != null && i >= 0 && i < playQueue.length) {
-        playIndex = i;
-        _saveRecent(playQueue[i]);
-        if (mounted) setState(() {});
-      }
-    }));
     subs.add(player.processingStateStream.listen((st) {
       if (st == ProcessingState.completed) {
         if (repeat) {
-          player.seek(Duration.zero, index: playIndex);
+          player.seek(Duration.zero);
           player.play();
-        } else if (playIndex + 1 >= playQueue.length && waveActive) {
+        } else if (playIndex + 1 < playQueue.length) {
+          jumpTo(playIndex + 1);
+        } else if (waveActive) {
           addMoreWave();
         }
       }
     }));
+    subs.add(player.errorStream.listen((e) {
+      if (e != null && mounted) say('Ошибка: ${e.message}');
+    }));
+    listenTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (player.playing) {
+        listenSeconds += 30;
+        save();
+      }
+    });
   }
 
   void save() {
@@ -318,10 +787,16 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       'recent': recent,
       'mood': mood,
       'currentMood': currentMood,
-      'taste': taste,
+      'source': source,
       'serverUrl': serverUrl,
       'viz': viz,
+      'warningsHidden': warningsHidden,
+      'nick': nick,
+      'onboarded': onboarded,
+      'taste': taste,
       'edits': edits,
+      'listenSeconds': listenSeconds,
+      'firstRun': firstRunMs,
     });
     saving = saving.then((_) => state.writeAsString(data)).then((_) {}).catchError((_) {});
     final yc = jsonEncode({for (final e in onlineCache.entries) e.key: e.value.toJson()});
@@ -340,8 +815,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     setState(() {
       metas = data;
       artCache.clear();
-      songs = paths
-        ..sort((a, b) => titleOf(a).toLowerCase().compareTo(titleOf(b).toLowerCase()));
+      songs = paths..sort((a, b) => titleOf(a).toLowerCase().compareTo(titleOf(b).toLowerCase()));
       for (final e in data.entries) {
         final art = e.value.art;
         if (art != null && !File('${e.key}.jpg').existsSync()) artCache[e.key] = MemoryImage(art);
@@ -360,9 +834,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
         final cover = await fetchCoverBytes('$artist $title');
         if (cover != null && cover.isNotEmpty) {
           await File('$p.jpg').writeAsBytes(cover);
-          if (mounted) {
-            setState(() => artCache[p] = FileImage(File('$p.jpg')));
-          }
+          if (mounted) setState(() => artCache[p] = FileImage(File('$p.jpg')));
         }
       } catch (_) {}
     }
@@ -424,18 +896,13 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     return metas[id]?.duration ?? 0;
   }
 
-  String? coverUrlOf(String id) {
-    if (isOnline(id)) return onlineCache[id.substring(3)]?.cover;
-    return null;
-  }
-
   File _customCoverFile(String id) => File('${dir.path}/cover_${_safe(id)}.jpg');
 
   ImageProvider? artOf(String id) {
     final custom = _customCoverFile(id);
     if (custom.existsSync()) return FileImage(custom);
     if (isOnline(id)) {
-      final u = coverUrlOf(id);
+      final u = onlineCache[id.substring(3)]?.cover;
       return u == null || u.isEmpty ? null : NetworkImage(u);
     }
     final side = File('$id.jpg');
@@ -461,6 +928,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
               errorBuilder: (_, __, ___) => Icon(Icons.music_note_rounded, size: size * .4)),
     );
   }
+
+  /* ---------- сеть ---------- */
 
   Future<dynamic> _httpJson(String url) async {
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
@@ -504,11 +973,36 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     return null;
   }
 
-  Future<List<OnlineTrack>> searchServer(String query, {int limit = 20}) async {
+  Future<List<OnlineTrack>> searchDirect(String query, {int limit = 20}) async {
     final out = <OnlineTrack>[];
     try {
-      final j = await _httpJson(
-          '$serverUrl/search?q=${Uri.encodeQueryComponent(query)}&limit=$limit');
+      final results = await yt.search.search(query);
+      for (final v in results) {
+        final dur = v.duration;
+        if (dur == null || dur.inSeconds < 20 || dur.inSeconds > 1200) continue;
+        final id = v.id.value;
+        if (!_ytIdRe.hasMatch(id)) continue;
+        final t = OnlineTrack(
+          id,
+          v.title,
+          v.author,
+          '${v.thumbnails.highResUrl}',
+          dur.inSeconds,
+        );
+        out.add(t);
+        onlineCache[id] = t;
+        if (out.length >= limit) break;
+      }
+    } catch (e) {
+      say('YouTube: $e');
+    }
+    return out;
+  }
+
+  Future<List<OnlineTrack>> searchServerQ(String query, {int limit = 20}) async {
+    final out = <OnlineTrack>[];
+    try {
+      final j = await _httpJson('$serverUrl/search?q=${Uri.encodeQueryComponent(query)}&limit=$limit');
       final items = (j['items'] as List?) ?? [];
       for (final it in items) {
         if (it is! Map) continue;
@@ -527,18 +1021,48 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
         onlineCache[vid] = t;
       }
     } catch (e) {
-      say('Сервер недоступен: $e');
+      say('Сервер: $e');
     }
     return out;
+  }
+
+  Future<List<OnlineTrack>> searchOnline(String query, {int limit = 20}) async {
+    if (source == 'local') return [];
+    if (source == 'server') return searchServerQ(query, limit: limit);
+    final direct = await searchDirect(query, limit: limit);
+    if (direct.isNotEmpty) return direct;
+    return searchServerQ(query, limit: limit);
+  }
+
+  Future<Uri> directAudioUrl(String videoId) async {
+    final manifest = await yt.videos.streamsClient.getManifest(
+      VideoId(videoId),
+      ytClients: [
+        YoutubeApiClient.iosVr,
+        YoutubeApiClient.ios,
+        YoutubeApiClient.androidVr,
+      ],
+    );
+    final mp4 = manifest.audioOnly.where((a) => a.container == StreamContainer.mp4).toList();
+    final pool = mp4.isNotEmpty ? mp4 : manifest.audioOnly.toList();
+    if (pool.isEmpty) throw Exception('нет потока');
+    pool.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+    return pool.first.url;
   }
 
   Future<AudioSource> sourceFor(String id) async {
     if (isOnline(id)) {
       final t = onlineCache[id.substring(3)];
       if (t == null) throw Exception('нет данных');
+      Uri uri;
+      if (source == 'server') {
+        uri = Uri.parse('$serverUrl/audio?id=${t.id}');
+      } else {
+        uri = await directAudioUrl(t.id);
+      }
       return AudioSource.uri(
-        Uri.parse('$serverUrl/audio?id=${t.id}'),
-        headers: const {'User-Agent': 'Mozilla/5.0'},
+        uri,
+        headers: const {'User-Agent': 'Mozilla/5.0', 'Accept': 'audio/*'},
         tag: MediaItem(
           id: id,
           title: titleOf(id),
@@ -561,44 +1085,52 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     );
   }
 
-  Future<void> setQueueAndPlay(List<String> ids, int startIndex) async {
-    if (ids.isEmpty) return;
-    playQueue = ids;
-    playIndex = startIndex.clamp(0, ids.length - 1);
-    final children = <AudioSource>[];
-    for (final id in ids) {
-      try {
-        children.add(await sourceFor(id));
-      } catch (_) {}
-    }
-    if (children.isEmpty) return say('Не удалось открыть треки');
-    queue = ConcatenatingAudioSource(children: children, useLazyPreparation: true);
-    await player.setAudioSource(queue!, initialIndex: playIndex);
-    player.play();
-    _saveRecent(ids[playIndex]);
-    if (mounted) setState(() {});
-  }
+  /* ---------- воспроизведение ---------- */
 
   Future<void> playList(List<String> ids, int index) async {
     waveActive = false;
-    await setQueueAndPlay(ids, index);
+    playQueue = List<String>.from(ids);
+    playIndex = index.clamp(0, ids.length - 1);
+    await _playCurrent();
   }
 
   Future<void> jumpTo(int index) async {
     if (index < 0 || index >= playQueue.length) return;
     playIndex = index;
+    await _playCurrent();
+  }
+
+  Future<void> _playCurrent() async {
+    final id = playQueue[playIndex];
     try {
-      await player.seek(Duration.zero, index: index);
-      if (!player.playing) player.play();
-    } catch (_) {
-      await playList(playQueue, index);
+      final src = await sourceFor(id);
+      await player.setAudioSource(src);
+      player.play();
+      _saveRecent(id);
+      if (mounted) setState(() {});
+    } catch (e) {
+      say('Не удалось открыть: $e');
+      if (playIndex + 1 < playQueue.length) {
+        playIndex++;
+        await _playCurrent();
+      }
     }
-    if (mounted) setState(() {});
   }
 
   void _saveRecent(String id) {
     setState(() => recent = [id, ...recent.where((e) => e != id)].take(30).toList());
+    if (DateTime.now().hour < 6) nightTracks.add(id);
     save();
+  }
+
+  void togglePlay() {
+    if (player.playing) {
+      player.pause();
+    } else if (playQueue.isEmpty) {
+      startWave();
+    } else {
+      player.play();
+    }
   }
 
   void toggleShuffle() {
@@ -610,37 +1142,13 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
         rest.shuffle();
         playQueue = [if (cur != null) cur, ...rest];
         playIndex = 0;
-        setQueueAndPlay(playQueue, 0);
       }
     });
   }
 
   void toggleRepeat() => setState(() => repeat = !repeat);
 
-  int tasteLevel(String artist) => taste[artist] ?? 1;
-
-  double tasteWeight(String artist) {
-    switch (tasteLevel(artist)) {
-      case 0:
-        return 1.6;
-      case 2:
-        return 0.5;
-      case 3:
-        return 0.0;
-      default:
-        return 1.0;
-    }
-  }
-
-  void setTaste(String artist, int level) {
-    setState(() => taste[artist] = level);
-    save();
-  }
-
-  void setViz(String v) {
-    setState(() => viz = v);
-    save();
-  }
+  /* ---------- волна ---------- */
 
   String _detectMood(String text) {
     final low = text.toLowerCase();
@@ -664,9 +1172,11 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
         ..sort((a, b) => tasteWeight(artistOf(b)).compareTo(tasteWeight(artistOf(a))));
 
       final onlinePool = <OnlineTrack>[];
-      final queries = moodQueries[currentMood] ?? ['top hits', 'popular music'];
-      for (final q in queries.take(2)) {
-        onlinePool.addAll(await searchServer(q, limit: 10));
+      if (source != 'local') {
+        final queries = moodQueries[currentMood] ?? ['top hits', 'popular music'];
+        for (final q in queries.take(2)) {
+          onlinePool.addAll(await searchOnline(q, limit: 10));
+        }
       }
 
       final tags = moodTags[currentMood];
@@ -690,7 +1200,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
         if (!uniq.contains(x)) uniq.add(x);
       }
       if (uniq.isEmpty) return say('Ничего не нашли для настроения');
-      await setQueueAndPlay(uniq, 0);
+      playQueue = uniq;
+      playIndex = 0;
+      await _playCurrent();
     } catch (e) {
       say('Волна: $e');
     } finally {
@@ -699,20 +1211,14 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   }
 
   Future<void> addMoreWave() async {
-    if (!waveActive) return;
+    if (!waveActive || source == 'local') return;
     try {
       final queries = moodQueries[currentMood] ?? ['top hits', 'popular music'];
       final q = queries[Random().nextInt(queries.length)];
-      final more = await searchServer(q, limit: 8);
+      final more = await searchOnline(q, limit: 8);
       final ids = more.map((t) => onlineId(t.id)).where((id) => !playQueue.contains(id)).toList();
       if (ids.isEmpty) return;
       playQueue.addAll(ids.take(5));
-      for (final id in ids.take(5)) {
-        try {
-          await queue?.add(await sourceFor(id));
-        } catch (_) {}
-      }
-      if (mounted) setState(() {});
     } catch (_) {}
   }
 
@@ -723,8 +1229,10 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       final artist = artistOf(id);
       final title = titleOf(id);
       final pool = <OnlineTrack>[];
-      pool.addAll(await searchServer('$artist similar songs', limit: 10));
-      pool.addAll(await searchServer('$title $artist', limit: 8));
+      if (source != 'local') {
+        pool.addAll(await searchOnline('$artist similar songs', limit: 10));
+        pool.addAll(await searchOnline('$title $artist', limit: 8));
+      }
       final local = songs
           .where((p) =>
               !hidden.contains(p) &&
@@ -742,7 +1250,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
         if (!uniq.contains(x)) uniq.add(x);
       }
       if (uniq.isEmpty) return say('Ничего не нашли');
-      await setQueueAndPlay(uniq, 0);
+      playQueue = uniq;
+      playIndex = 0;
+      await _playCurrent();
     } catch (e) {
       say('Вкус по треку: $e');
     } finally {
@@ -765,6 +1275,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     startWave();
   }
 
+  /* ---------- библиотека ---------- */
+
   Future<void> add() async {
     final res = await FilePicker.platform.pickFiles(
         allowMultiple: true, type: FileType.custom, allowedExtensions: exts);
@@ -773,45 +1285,6 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       if (!await to.exists()) await File(p).copy(to.path);
     }
     await scan();
-  }
-
-  Future<void> downloadTrack(String id) async {
-    if (!isOnline(id)) return say('Уже сохранён офлайн');
-    final vid = id.substring(3);
-    final t = onlineCache[vid];
-    if (t == null) return say('Нет данных о треке');
-    say('Скачивание...');
-    try {
-      final c = HttpClient()..connectionTimeout = const Duration(seconds: 20);
-      final req = await c.getUrl(Uri.parse('$serverUrl/audio?id=$vid'));
-      final res = await req.close();
-      if (res.statusCode != 200) throw Exception('http ${res.statusCode}');
-      final safe = '${t.artist} - ${t.title} [${t.id}]'.replaceAll(RegExp(r'[/\\:*?"<>|]'), ' ');
-      final path = '${dir.path}/$safe.m4a';
-      final sink = File(path).openWrite();
-      await res.pipe(sink);
-      c.close();
-      if (t.cover.isNotEmpty) {
-        final img = await _httpBytes(t.cover);
-        if (img != null) await File('$path.jpg').writeAsBytes(img);
-      }
-      await scan();
-      say('Скачано офлайн');
-    } catch (e) {
-      say('Скачать: $e');
-    }
-  }
-
-  void togglePlay() {
-    if (player.playing) {
-      player.pause();
-    } else {
-      if (player.processingState == ProcessingState.idle || playQueue.isEmpty) {
-        startWave();
-      } else {
-        player.play();
-      }
-    }
   }
 
   void toggleLike(String id) {
@@ -832,9 +1305,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     if (playQueue.isEmpty) {
       playList([id], 0);
     } else {
-      final insertAt = playIndex + 1;
-      playQueue.insert(insertAt, id);
-      sourceFor(id).then((src) => queue?.insert(insertAt, src)).catchError((_) {});
+      playQueue.insert(playIndex + 1, id);
       setState(() {});
       say('Добавлено в очередь');
     }
@@ -848,7 +1319,49 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       searched = false;
       busy = false;
     });
-    searchOnline();
+    searchOnlineNow();
+  }
+
+  Future<void> searchOnlineNow() async {
+    final q = net.trim();
+    if (q.isEmpty) return;
+    final my = ++seq;
+    setState(() => busy = true);
+    try {
+      final list = await searchOnline(q, limit: 25);
+      if (my != seq || !mounted) return;
+      found = list;
+    } catch (e) {
+      if (my == seq && mounted) say('Поиск: $e');
+    }
+    if (mounted && my == seq) {
+      setState(() {
+        busy = false;
+        searched = true;
+      });
+    }
+  }
+
+  /* ---------- вкус ---------- */
+
+  int tasteLevel(String artist) => taste[artist] ?? 1;
+
+  double tasteWeight(String artist) {
+    switch (tasteLevel(artist)) {
+      case 0:
+        return 1.6;
+      case 2:
+        return 0.5;
+      case 3:
+        return 0.0;
+      default:
+        return 1.0;
+    }
+  }
+
+  void setTaste(String artist, int level) {
+    setState(() => taste[artist] = level);
+    save();
   }
 
   List<MapEntry<String, double>> tasteArtists() {
@@ -886,6 +1399,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     }
     return null;
   }
+
+  /* ---------- меню / шторки ---------- */
 
   void openQueue() => showModalBottomSheet(
       context: context,
@@ -960,6 +1475,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     }
   }
 
+  /* ---------- UI-куски ---------- */
+
   Widget row(List<String> list, int i) {
     final id = list[i];
     return ListTile(
@@ -978,8 +1495,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                   style: const TextStyle(fontSize: 12, color: Color(0xFFD0D0D2)))),
           const SizedBox(width: 4),
         ],
-        IconButton(
-            icon: Line('heart', fill: likes.contains(id)), onPressed: () => toggleLike(id)),
+        IconButton(icon: Line('heart', fill: likes.contains(id)), onPressed: () => toggleLike(id)),
         IconButton(
             icon: const Icon(Icons.more_vert_rounded, color: soft),
             onPressed: () => openTrackSheet(id)),
@@ -1031,121 +1547,349 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
           onPressed: togglePlay,
           icon: Morph(player.playing, Colors.white)));
 
+  Widget seekBar() => SeekBar(player, anim);
+
   Widget nowCard() {
     final item = player.sequenceState?.currentSource?.tag;
     if (item is! MediaItem) return const SizedBox.shrink();
-    return Container(
-        margin: const EdgeInsets.all(16),
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(color: card, borderRadius: BorderRadius.circular(26)),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: openPlayer,
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(item.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
-                Text(item.artist ?? '', maxLines: 1, style: const TextStyle(color: soft)),
-              ])),
-          const SizedBox(height: 8),
-          VizBar(player: player, anim: anim, type: viz, height: 72),
-          const SizedBox(height: 4),
-          Wrap(alignment: WrapAlignment.center, children: [
-            IconButton(
-                onPressed: () {
-                  if (playIndex > 0) jumpTo(playIndex - 1);
-                },
-                icon: const Icon(Icons.skip_previous_rounded)),
-            playButton(),
-            IconButton(
-                onPressed: () {
-                  if (playIndex + 1 < playQueue.length) jumpTo(playIndex + 1);
-                },
-                icon: const Icon(Icons.skip_next_rounded)),
-            IconButton(onPressed: openQueue, icon: const Icon(Icons.queue_music_rounded)),
-            IconButton(onPressed: sleepMenu, icon: const Icon(Icons.bedtime_outlined)),
+    final id = item.id;
+    final art = artOf(id);
+    final hue = (titleOf(id).hashCode % 360).toDouble();
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(26),
+      child: Stack(children: [
+        Positioned.fill(
+            child: PlayerBackdrop(art: art, hue: hue, lava: true, lavaT: lavaAnim.value * 2 * pi)),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: openPlayer,
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                  Text(item.artist ?? '', maxLines: 1, style: const TextStyle(color: soft)),
+                ])),
+            seekBar(),
+            Wrap(alignment: WrapAlignment.center, children: [
+              IconButton(
+                  onPressed: () {
+                    if (playIndex > 0) jumpTo(playIndex - 1);
+                  },
+                  icon: const Icon(Icons.skip_previous_rounded)),
+              playButton(),
+              IconButton(
+                  onPressed: () {
+                    if (playIndex + 1 < playQueue.length) jumpTo(playIndex + 1);
+                  },
+                  icon: const Icon(Icons.skip_next_rounded)),
+              IconButton(onPressed: openQueue, icon: const Icon(Icons.queue_music_rounded)),
+              IconButton(onPressed: sleepMenu, icon: const Icon(Icons.bedtime_outlined)),
+            ]),
           ]),
-        ]));
+        ),
+      ]),
+    );
   }
 
-  Future<void> searchOnline() async {
-    final q = net.trim();
-    if (q.isEmpty) return;
-    final my = ++seq;
-    setState(() => busy = true);
-    try {
-      final list = await searchServer(q, limit: 25);
-      if (my != seq || !mounted) return;
-      found = list;
-    } catch (e) {
-      if (my == seq && mounted) say('Поиск: $e');
-    }
-    if (mounted && my == seq) {
-      setState(() {
-        busy = false;
-        searched = true;
-      });
-    }
-  }
-
-  Widget settingsSection() => Padding(
-      padding: const EdgeInsets.fromLTRB(16, 24, 16, 24),
+  Widget _tasteShade(String artist, double share) {
+    final pct = (share * 100).round();
+    final cid = coverIdForArtist(artist);
+    const labels = ['Чаще', 'Средне', 'Реже', 'Нет'];
+    final level = tasteLevel(artist);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text('Визуализация', style: TextStyle(color: soft, fontSize: 15)),
-        const SizedBox(height: 8),
-        Wrap(spacing: 8, runSpacing: 8, children: [
-          for (final e in vizLabels.entries)
+        Row(children: [
+          cid != null
+              ? cover(cid, 88)
+              : Container(
+                  width: 88,
+                  height: 88,
+                  decoration: BoxDecoration(color: pill, borderRadius: BorderRadius.circular(18)),
+                  child: const Icon(Icons.music_note_rounded, color: soft)),
+          const SizedBox(width: 14),
+          Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            CustomPaint(size: const Size(150, 44), painter: DotPercent('$pct%')),
+            const SizedBox(height: 4),
+            Text(artist, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+            Text('в оттенке $pct %', style: const TextStyle(color: soft, fontSize: 13)),
+          ])),
+        ]),
+        const SizedBox(height: 10),
+        Wrap(spacing: 8, children: [
+          for (var i = 0; i < labels.length; i++)
             ChoiceChip(
-              label: Text(e.value),
-              selected: viz == e.key,
+              label: Text(labels[i]),
+              selected: level == i,
               showCheckmark: false,
               selectedColor: Colors.white,
               backgroundColor: pill,
-              labelStyle: TextStyle(color: viz == e.key ? Colors.black : Colors.white),
+              labelStyle: TextStyle(color: level == i ? Colors.black : Colors.white),
               shape: const StadiumBorder(),
-              onSelected: (_) => setViz(e.key),
+              onSelected: (_) => setTaste(artist, i),
             ),
         ]),
-        const SizedBox(height: 6),
-        Text(
-            viz == 'lava'
-                ? 'Жидкость поднимается по мере проигрывания, пузыри переливаются.'
-                : viz == 'wave'
-                    ? 'Классическая бегущая волна.'
-                    : viz == 'bars'
-                        ? 'Столбики-спектр.'
-                        : 'Сетка точек, заполняется по прогрессу.',
-            style: const TextStyle(color: soft, fontSize: 12)),
-        const SizedBox(height: 24),
-        const Text('Сервер', style: TextStyle(color: soft, fontSize: 15)),
-        const SizedBox(height: 8),
-        TextField(
-          controller: TextEditingController(text: serverUrl),
-          style: const TextStyle(fontSize: 14),
-          decoration: InputDecoration(
-              hintText: 'http://192.168.1.145:8000',
-              filled: true,
-              fillColor: pill,
-              border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
-          onSubmitted: (v) {
-            var n = v.trim();
-            if (n.isEmpty) return;
-            if (!n.startsWith('http://') && !n.startsWith('https://')) n = 'http://$n';
-            while (n.endsWith('/')) {
-              n = n.substring(0, n.length - 1);
-            }
-            setState(() => serverUrl = n);
-            save();
-            say('Сохранено: $n');
-          },
+      ]),
+    );
+  }
+
+  /* ---------- профиль и настройки (вкладка 4) ---------- */
+
+  List<String> get achievements {
+    final list = <String>[];
+    final count = songs.length + likes.length + recent.length;
+    if (count >= 10) list.add('10 треков');
+    if (count >= 100) list.add('100 треков');
+    if (count >= 500) list.add('500 треков');
+    if (count >= 1000) list.add('1000 треков');
+    if (nightTracks.length >= 10) list.add('Ночной слушатель');
+    if (likes.length >= 20) list.add('20 любимых');
+    if (listenSeconds >= 3600) list.add('Час в Volna');
+    if (listenSeconds >= 36000) list.add('10 часов в Volna');
+    return list;
+  }
+
+  Widget profilePage() {
+    final artists = tasteArtists();
+    final tracksCount = songs.length + recent.length + likes.length;
+    final hours = (listenSeconds / 3600).toStringAsFixed(1);
+    final firstRun = DateTime.fromMillisecondsSinceEpoch(firstRunMs);
+    final days = DateTime.now().difference(firstRun).inDays + 1;
+
+    return [
+      Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          child: Row(children: [
+            const SizedBox(width: 56),
+            Expanded(
+                child: Container(
+                    height: 48,
+                    decoration: BoxDecoration(color: pill, borderRadius: BorderRadius.circular(24)),
+                    alignment: Alignment.center,
+                    child: const Text('Профиль',
+                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)))),
+            const SizedBox(width: 56),
+          ])),
+      // профиль
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(children: [
+          Container(
+            width: 72,
+            height: 72,
+            decoration: BoxDecoration(color: pill, borderRadius: BorderRadius.circular(24)),
+            child: CustomPaint(painter: CatLogo()),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              GestureDetector(
+                onTap: () async {
+                  final c = TextEditingController(text: nick);
+                  final res = await showDialog<String>(
+                    context: context,
+                    builder: (_) => AlertDialog(
+                      backgroundColor: pill,
+                      title: const Text('Ник'),
+                      content: TextField(
+                        controller: c,
+                        decoration: const InputDecoration(hintText: 'Как тебя звать'),
+                      ),
+                      actions: [
+                        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
+                        TextButton(
+                            onPressed: () => Navigator.pop(context, c.text.trim()),
+                            child: const Text('Сохранить')),
+                      ],
+                    ),
+                  );
+                  if (res != null) {
+                    setState(() => nick = res);
+                    save();
+                  }
+                },
+                child: Text(nick.isEmpty ? 'Без имени' : nick,
+                    style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+              ),
+              const SizedBox(height: 4),
+              Text('С нами $days дн.', style: const TextStyle(color: soft, fontSize: 13)),
+            ]),
+          ),
+        ]),
+      ),
+      // статистика
+      Container(
+          margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(color: card, borderRadius: BorderRadius.circular(20)),
+          child: Column(children: [
+            _stat('Треков', '$tracksCount'),
+            _stat('Часов', hours),
+            _stat('Артистов', '${artists.length}'),
+            _stat('Лайков', '${likes.length}'),
+            _stat('Настроение', currentMood.isEmpty ? '—' : moodLabels[currentMood]!),
+          ])),
+      // достижения
+      if (achievements.isNotEmpty) ...[
+        const Padding(
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: Text('Достижения', style: TextStyle(color: soft, fontSize: 15))),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Wrap(spacing: 8, runSpacing: 8, children: [
+            for (final a in achievements)
+              Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(color: pill, borderRadius: BorderRadius.circular(16)),
+                  child: Text(a, style: const TextStyle(fontSize: 13))),
+          ]),
         ),
-        const SizedBox(height: 4),
-        const Text('Нажми Enter, чтобы сохранить. ПК и телефон должны быть в одной Wi-Fi.',
-            style: TextStyle(color: soft, fontSize: 12)),
-      ]));
+      ],
+      // вкус
+      if (artists.isNotEmpty) ...[
+        const Padding(
+            padding: EdgeInsets.fromLTRB(16, 20, 16, 8),
+            child: Text('Вкус', style: TextStyle(color: soft, fontSize: 15))),
+        Container(
+            margin: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            decoration: BoxDecoration(color: card, borderRadius: BorderRadius.circular(24)),
+            child: Column(children: [
+              for (final e in artists)
+                ListTile(
+                  dense: true,
+                  leading: CustomPaint(size: const Size(24, 24), painter: HalftoneDot()),
+                  title: Text(e.key, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+                  trailing: Text('${(e.value * 100).round()}%',
+                      style: const TextStyle(color: Colors.white70, fontSize: 17)),
+                ),
+            ])),
+        const Padding(
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: Text('Оттенки вкуса', style: TextStyle(color: soft, fontSize: 15))),
+        for (final e in artists) _tasteShade(e.key, e.value),
+      ],
+      // не нравится
+      const Padding(
+          padding: EdgeInsets.fromLTRB(16, 20, 16, 8),
+          child: Text('Не нравится', style: TextStyle(color: soft, fontSize: 15))),
+      if (hidden.isEmpty)
+        const Padding(
+            padding: EdgeInsets.all(16), child: Text('Пусто', style: TextStyle(color: soft))),
+      for (final id in hidden.toList())
+        ListTile(
+          leading: cover(id, 48),
+          title: Text(titleOf(id), maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: Text(artistOf(id), style: const TextStyle(color: soft)),
+          trailing: IconButton(
+              icon: const Icon(Icons.heart_broken_rounded),
+              onPressed: () {
+                setState(() => hidden.remove(id));
+                save();
+              }),
+        ),
+      // настройки
+      const Padding(
+          padding: EdgeInsets.fromLTRB(16, 20, 16, 8),
+          child: Text('Настройки', style: TextStyle(color: soft, fontSize: 15))),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('Источник музыки', style: TextStyle(fontSize: 13, color: soft)),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            for (final e in sourceLabels.entries)
+              ChoiceChip(
+                label: Text(e.value),
+                selected: source == e.key,
+                showCheckmark: false,
+                selectedColor: Colors.white,
+                backgroundColor: pill,
+                labelStyle: TextStyle(color: source == e.key ? Colors.black : Colors.white),
+                shape: const StadiumBorder(),
+                onSelected: (_) {
+                  setState(() => source = e.key);
+                  save();
+                },
+              ),
+          ]),
+          if (source == 'server') ...[
+            const SizedBox(height: 10),
+            TextField(
+              controller: TextEditingController(text: serverUrl),
+              style: const TextStyle(fontSize: 14),
+              decoration: InputDecoration(
+                  hintText: 'http://192.168.1.145:8000',
+                  filled: true,
+                  fillColor: pill,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
+              onSubmitted: (v) {
+                var n = v.trim();
+                if (n.isEmpty) return;
+                if (!n.startsWith('http')) n = 'http://$n';
+                while (n.endsWith('/')) n = n.substring(0, n.length - 1);
+                setState(() => serverUrl = n);
+                save();
+                say('Сохранено');
+              },
+            ),
+          ],
+          const SizedBox(height: 16),
+          const Text('Визуализация', style: TextStyle(fontSize: 13, color: soft)),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            for (final e in vizLabels.entries)
+              ChoiceChip(
+                label: Text(e.value),
+                selected: viz == e.key,
+                showCheckmark: false,
+                selectedColor: Colors.white,
+                backgroundColor: pill,
+                labelStyle: TextStyle(color: viz == e.key ? Colors.black : Colors.white),
+                shape: const StadiumBorder(),
+                onSelected: (_) {
+                  setState(() => viz = e.key);
+                  save();
+                },
+              ),
+          ]),
+          const SizedBox(height: 16),
+          Row(children: [
+            const Expanded(
+                child: Text('Предупреждения показывать',
+                    style: TextStyle(fontSize: 14))),
+            Switch(
+              value: !warningsHidden,
+              onChanged: (v) {
+                setState(() => warningsHidden = !v);
+                save();
+              },
+            ),
+          ]),
+          const SizedBox(height: 8),
+          Text('Volna · версия 1.0.0', style: const TextStyle(color: soft, fontSize: 12)),
+          const SizedBox(height: 24),
+        ]),
+      ),
+    ];
+  }
+
+  Widget _stat(String label, String value) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(children: [
+          Text(label, style: const TextStyle(color: soft, fontSize: 14)),
+          const Spacer(),
+          Text(value, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+        ]),
+      );
+
+  /* ---------- страницы ---------- */
 
   List<Widget> get page {
     if (tab == 0) {
@@ -1154,13 +1898,16 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
             alignment: Alignment.centerLeft,
             child: Padding(
                 padding: const EdgeInsets.all(16),
-                child: CustomPaint(size: const Size(34, 34), painter: Logo()))),
+                child: CustomPaint(size: const Size(34, 34), painter: CatLogo()))),
         SizedBox(
-            height: 150,
-            child: AnimatedBuilder(
-                animation: anim,
-                builder: (_, __) =>
-                    CustomPaint(painter: Dots(player.playing ? anim.value : 0)))),
+          height: 170,
+          child: AnimatedBuilder(
+            animation: lavaAnim,
+            builder: (_, __) => CustomPaint(
+              painter: LavaDots(t: lavaAnim.value * 2 * pi, playing: player.playing),
+            ),
+          ),
+        ),
         Padding(
             padding: const EdgeInsets.all(16),
             child: Row(children: [
@@ -1220,9 +1967,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
               busy = false;
             });
           } else {
-            debounce = Timer(const Duration(milliseconds: 500), () => searchOnline());
+            debounce = Timer(const Duration(milliseconds: 450), searchOnlineNow);
           }
-        }, (_) => searchOnline()),
+        }, (_) => searchOnlineNow()),
         if (busy) const Padding(padding: EdgeInsets.all(16), child: LinearProgressIndicator()),
         if (searched && !busy && found.isEmpty)
           const Center(
@@ -1248,123 +1995,22 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                   })),
       ];
     }
-    final artists = tasteArtists();
-    return [
-      Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-          child: Row(children: [
-            GestureDetector(
-                onTap: () => setState(() => tab = 0),
-                child: Container(
-                    width: 44,
-                    height: 44,
-                    decoration: const BoxDecoration(color: pill, shape: BoxShape.circle),
-                    child: const Icon(Icons.chevron_left_rounded))),
-            const SizedBox(width: 12),
-            Expanded(
-                child: Container(
-                    height: 48,
-                    decoration:
-                        BoxDecoration(color: pill, borderRadius: BorderRadius.circular(24)),
-                    alignment: Alignment.center,
-                    child: const Text('Вкус',
-                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)))),
-          ])),
-      if (artists.isEmpty)
-        const Padding(
-            padding: EdgeInsets.all(24),
-            child: Center(
-                child: Text('Слушайте треки, чтобы Volna изучила ваш вкус',
-                    textAlign: TextAlign.center, style: TextStyle(color: soft)))),
-      if (artists.isNotEmpty)
-        Container(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            decoration: BoxDecoration(color: card, borderRadius: BorderRadius.circular(24)),
-            child: Column(children: [
-              for (final e in artists)
-                ListTile(
-                  dense: true,
-                  leading: CustomPaint(size: const Size(24, 24), painter: HalftoneDot()),
-                  title:
-                      Text(e.key, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-                  trailing: Text('${(e.value * 100).round()}%',
-                      style: const TextStyle(color: Colors.white70, fontSize: 17)),
-                ),
-            ])),
-      if (artists.isNotEmpty)
-        const Padding(
-            padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
-            child: Text('Оттенки вкуса', style: TextStyle(color: soft, fontSize: 15))),
-      for (final e in artists) _tasteShade(e.key, e.value),
-      const Padding(
-          padding: EdgeInsets.fromLTRB(16, 20, 16, 8),
-          child: Text('Не нравится', style: TextStyle(color: soft, fontSize: 15))),
-      if (hidden.isEmpty)
-        const Padding(
-            padding: EdgeInsets.all(16), child: Text('Пусто', style: TextStyle(color: soft))),
-      for (final id in hidden.toList())
-        ListTile(
-          leading: cover(id, 48),
-          title: Text(titleOf(id), maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle: Text(artistOf(id), style: const TextStyle(color: soft)),
-          trailing: IconButton(
-              icon: const Icon(Icons.heart_broken_rounded),
-              onPressed: () {
-                setState(() => hidden.remove(id));
-                save();
-              }),
-        ),
-      settingsSection(),
-    ];
-  }
-
-  Widget _tasteShade(String artist, double share) {
-    final pct = (share * 100).round();
-    final cid = coverIdForArtist(artist);
-    const labels = ['Чаще', 'Средне', 'Реже', 'Нет'];
-    final level = tasteLevel(artist);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          cid != null
-              ? cover(cid, 88)
-              : Container(
-                  width: 88,
-                  height: 88,
-                  decoration:
-                      BoxDecoration(color: pill, borderRadius: BorderRadius.circular(18)),
-                  child: const Icon(Icons.music_note_rounded, color: soft)),
-          const SizedBox(width: 14),
-          Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            CustomPaint(size: const Size(150, 44), painter: DotPercent('$pct%')),
-            const SizedBox(height: 4),
-            Text(artist, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-            Text('в оттенке $pct %', style: const TextStyle(color: soft, fontSize: 13)),
-          ])),
-        ]),
-        const SizedBox(height: 10),
-        Wrap(spacing: 8, children: [
-          for (var i = 0; i < labels.length; i++)
-            ChoiceChip(
-              label: Text(labels[i]),
-              selected: level == i,
-              showCheckmark: false,
-              selectedColor: Colors.white,
-              backgroundColor: pill,
-              labelStyle: TextStyle(color: level == i ? Colors.black : Colors.white),
-              shape: const StadiumBorder(),
-              onSelected: (_) => setTaste(artist, i),
-            ),
-        ]),
-      ]),
-    );
+    return profilePage();
   }
 
   @override
   Widget build(BuildContext context) {
+    if (!onboarded) {
+      return Onboarding(
+        onDone: (mode) {
+          setState(() {
+            source = mode;
+            onboarded = true;
+          });
+          save();
+        },
+      );
+    }
     final item = player.sequenceState?.currentSource?.tag as MediaItem?;
     return Scaffold(
       body: SafeArea(child: ListView(physics: const BouncingScrollPhysics(), children: page)),
@@ -1401,8 +2047,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                             onTap: openPlayer)),
                   ),
                 Container(
-                    decoration:
-                        BoxDecoration(color: card, borderRadius: BorderRadius.circular(30)),
+                    decoration: BoxDecoration(color: card, borderRadius: BorderRadius.circular(30)),
                     child: Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
                       for (final (i, icon) in ['home', 'bag', 'search', 'radar'].indexed)
                         IconButton(
@@ -1423,135 +2068,113 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   }
 }
 
-/* ================== РЕДАКТОР ТРЕКА ================== */
+/* ---------- онбординг ---------- */
 
-class TrackEditor extends StatefulWidget {
-  final _HomeState home;
-  final String id;
-  const TrackEditor(this.home, this.id, {super.key});
+class Onboarding extends StatefulWidget {
+  final ValueChanged<String> onDone;
+  const Onboarding({super.key, required this.onDone});
   @override
-  State<TrackEditor> createState() => _TrackEditorState();
+  State<Onboarding> createState() => _OnboardingState();
 }
 
-class _TrackEditorState extends State<TrackEditor> {
-  late TextEditingController titleCtrl;
-  late TextEditingController artistCtrl;
-  String mood = '';
-
-  @override
-  void initState() {
-    super.initState();
-    titleCtrl = TextEditingController(text: widget.home.titleOf(widget.id));
-    artistCtrl = TextEditingController(text: widget.home.artistOf(widget.id));
-    mood = widget.home.moodOf(widget.id);
-  }
-
-  @override
-  void dispose() {
-    titleCtrl.dispose();
-    artistCtrl.dispose();
-    super.dispose();
-  }
-
-  void save() {
-    widget.home.edits[widget.id] = {
-      'title': titleCtrl.text.trim(),
-      'artist': artistCtrl.text.trim(),
-      'mood': mood,
-    };
-    widget.home.save();
-    if (mounted) setState(() {});
-  }
+class _OnboardingState extends State<Onboarding> {
+  bool details = false;
+  String selected = 'direct';
 
   @override
   Widget build(BuildContext context) {
-    final home = widget.home;
-    return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
-      child: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('Редактировать трек',
-                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 16),
-            TextField(
-              controller: titleCtrl,
-              decoration: InputDecoration(
-                  hintText: 'Название',
-                  filled: true,
-                  fillColor: card,
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
-              onChanged: (_) => save(),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: artistCtrl,
-              decoration: InputDecoration(
-                  hintText: 'Артист',
-                  filled: true,
-                  fillColor: card,
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
-              onChanged: (_) => save(),
-            ),
-            const SizedBox(height: 16),
-            const Text('Настроение', style: TextStyle(color: soft, fontSize: 13)),
-            const SizedBox(height: 8),
-            Wrap(spacing: 8, runSpacing: 8, children: [
-              for (final m in moodLabels.entries)
-                ChoiceChip(
-                  label: Text(m.value),
-                  selected: mood == m.key,
-                  showCheckmark: false,
-                  selectedColor: Colors.white,
-                  backgroundColor: card,
-                  labelStyle: TextStyle(color: mood == m.key ? Colors.black : Colors.white),
-                  shape: const StadiumBorder(),
-                  onSelected: (_) {
-                    setState(() => mood = m.key);
-                    save();
-                  },
-                ),
-            ]),
-            const SizedBox(height: 20),
-            const Text('Обложка', style: TextStyle(color: soft, fontSize: 13)),
-            const SizedBox(height: 8),
-            Row(children: [
-              home.cover(widget.id, 72),
-              const SizedBox(width: 12),
-              Expanded(
-                child: TextButton.icon(
-                  onPressed: () async {
-                    await home.pickCover(widget.id);
-                    if (mounted) setState(() {});
-                  },
-                  icon: const Icon(Icons.image_rounded, size: 18),
-                  label: const Text('Выбрать из файлов'),
-                ),
-              ),
-            ]),
-            const SizedBox(height: 8),
-            Row(children: [
-              Expanded(
-                child: TextButton(
-                  onPressed: () {
-                    final f = home._customCoverFile(widget.id);
-                    if (f.existsSync()) f.deleteSync();
-                    if (mounted) setState(() {});
-                    home.say('Обложка сброшена');
-                  },
-                  child: const Text('Сбросить обложку', style: TextStyle(color: soft)),
-                ),
-              ),
-            ]),
-            const SizedBox(height: 16),
+            const SizedBox(height: 40),
             Center(
-              child: TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('Готово', style: TextStyle(fontSize: 16)),
+              child: Container(
+                width: 96,
+                height: 96,
+                decoration: BoxDecoration(color: pill, borderRadius: BorderRadius.circular(28)),
+                child: CustomPaint(painter: CatLogo()),
               ),
+            ),
+            const SizedBox(height: 20),
+            const Center(
+              child: Text('Volna', style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
+            ),
+            const Center(
+              child: Text('Музыка без подписок', style: TextStyle(color: soft, fontSize: 15)),
+            ),
+            const SizedBox(height: 30),
+            const Text('Откуда брать музыку',
+                style: TextStyle(fontSize: 15, color: soft)),
+            const SizedBox(height: 10),
+            _option('direct', 'Прямой YouTube', 'Ничего вводить не надо, как в Mochy'),
+            _option('server', 'Через свой ПК', 'Если YouTube блокирует — свой прокси'),
+            _option('local', 'Только локально', 'Файлы + Audius, без интернета'),
+            const Spacer(),
+            GestureDetector(
+              onTap: () => setState(() => details = !details),
+              child: Row(children: [
+                Icon(details ? Icons.expand_less : Icons.expand_more, color: soft),
+                const SizedBox(width: 6),
+                const Text('Подробнее', style: TextStyle(color: soft)),
+              ]),
+            ),
+            if (details)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text(
+                  'Volna не хранит и не раздаёт музыку. Он ищет треки на YouTube через открытый инструмент и играет их лично вам. '
+                  'Используйте только для личного прослушивания. Не выкладывайте сервер в открытый доступ.',
+                  style: TextStyle(color: soft, fontSize: 12, height: 1.4),
+                ),
+              ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              height: 52,
+              child: FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.white,
+                  foregroundColor: Colors.black,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
+                ),
+                onPressed: () => widget.onDone(selected),
+                child: const Text('Начать', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _option(String value, String title, String sub) {
+    final on = selected == value;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: InkWell(
+        onTap: () => setState(() => selected = value),
+        borderRadius: BorderRadius.circular(20),
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+              color: on ? Colors.white : pill, borderRadius: BorderRadius.circular(20)),
+          child: Row(children: [
+            Icon(on ? Icons.radio_button_checked : Icons.radio_button_off,
+                color: on ? Colors.black : Colors.white),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(title,
+                    style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: on ? Colors.black : Colors.white)),
+                Text(sub,
+                    style: TextStyle(fontSize: 12, color: on ? Colors.black54 : soft)),
+              ]),
             ),
           ]),
         ),
@@ -1560,7 +2183,7 @@ class _TrackEditorState extends State<TrackEditor> {
   }
 }
 
-/* ================== ПОЛНЫЙ ПЛЕЕР ================== */
+/* ---------- полный плеер ---------- */
 
 class PlayerPage extends StatefulWidget {
   final _HomeState home;
@@ -1621,46 +2244,14 @@ class _PlayerPageState extends State<PlayerPage> {
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(fit: StackFit.expand, children: [
-        RepaintBoundary(
-          child: art != null
-              ? ImageFiltered(
-                  imageFilter: ui.ImageFilter.blur(sigmaX: 38, sigmaY: 38),
-                  child: Transform.scale(
-                      scale: 1.35,
-                      child: Image(
-                          image: art,
-                          fit: BoxFit.cover,
-                          gaplessPlayback: true,
-                          errorBuilder: (_, __, ___) => Container(
-                              color: Color.lerp(Colors.black,
-                                  HSLColor.fromAHSL(1, hue, .5, .3).toColor(), .6)))),
-                )
-              : DecoratedBox(
-                  decoration: BoxDecoration(
-                      gradient: RadialGradient(
-                          center: Alignment.topCenter,
-                          radius: 1.2,
-                          colors: [
-                        HSLColor.fromAHSL(1, hue, .5, .35).toColor(),
-                        Colors.black
-                      ]))),
+        AnimatedBuilder(
+          animation: home.lavaAnim,
+          builder: (_, __) =>
+              PlayerBackdrop(art: art, hue: hue, lava: true, lavaT: home.lavaAnim.value * 2 * pi),
         ),
-        DecoratedBox(
-            decoration: BoxDecoration(
-                gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-              Colors.black.withValues(alpha: .35),
-              Colors.black.withValues(alpha: .7),
-              Colors.black,
-            ]))),
         ValueListenableBuilder<double>(
           valueListenable: _drag,
-          builder: (_, dy, child) => Transform.translate(
-            offset: Offset(0, dy),
-            child: child,
-          ),
+          builder: (_, dy, child) => Transform.translate(offset: Offset(0, dy), child: child),
           child: SafeArea(
               child: Column(children: [
             GestureDetector(
@@ -1733,10 +2324,10 @@ class _PlayerPageState extends State<PlayerPage> {
               const SizedBox(width: 8),
               Text(home.artistOf(id), style: const TextStyle(color: soft, fontSize: 15)),
             ]),
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: VizBar(player: p, anim: home.anim, type: home.viz, height: 76),
+              child: SeekBar(p, home.anim),
             ),
             Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -1748,8 +2339,8 @@ class _PlayerPageState extends State<PlayerPage> {
                       onTap: () => home.jumpTo(home.playIndex + 1),
                       child: Container(
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                              color: pill, borderRadius: BorderRadius.circular(18)),
+                          decoration:
+                              BoxDecoration(color: pill, borderRadius: BorderRadius.circular(18)),
                           child: Row(mainAxisSize: MainAxisSize.min, children: [
                             home.cover(nextId, 20),
                             const SizedBox(width: 8),
@@ -1830,7 +2421,10 @@ class _PlayerPageState extends State<PlayerPage> {
                             }),
                         IconButton(
                             icon: const Icon(Icons.download_rounded),
-                            onPressed: () => home.downloadTrack(id)),
+                            onPressed: () {
+                              // скачивание доступно только через сервер/локально; для direct — позже
+                              home.say('Скачивание доступно через сервер');
+                            }),
                       ])),
                   Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -1841,9 +2435,13 @@ class _PlayerPageState extends State<PlayerPage> {
                         IconButton(
                             icon: const Text('T',
                                 style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
-                            onPressed: () => home.say('Тексты скоро')),
-                        IconButton(
-                            icon: const Icon(Icons.tune_rounded), onPressed: home.sleepMenu),
+                            onPressed: () {
+                              Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                      builder: (_) => LyricsSheet(home: home, id: id)));
+                            }),
+                        IconButton(icon: const Icon(Icons.tune_rounded), onPressed: home.sleepMenu),
                       ])),
                 ])),
             const SizedBox(height: 12),
@@ -1854,7 +2452,81 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 }
 
-/* ================== КАРТОЧКА ТРЕКА ================== */
+/* ---------- лирика-шторка ---------- */
+
+class LyricsSheet extends StatefulWidget {
+  final _HomeState home;
+  final String id;
+  const LyricsSheet({super.key, required this.home, required this.id});
+  @override
+  State<LyricsSheet> createState() => _LyricsSheetState();
+}
+
+class _LyricsSheetState extends State<LyricsSheet> {
+  List<LyricLine> lines = [];
+  bool loading = true;
+  StreamSubscription? _posSub;
+  Duration pos = Duration.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _posSub = widget.home.player.positionStream.listen((p) {
+      if (mounted) setState(() => pos = p);
+    });
+    _load();
+  }
+
+  Future<void> _load() async {
+    final title = widget.home.titleOf(widget.id);
+    final artist = widget.home.artistOf(widget.id);
+    final lines = await LyricsService.fetch(
+        title: title, artist: artist, duration: widget.home.player.duration);
+    if (mounted) {
+      setState(() {
+        this.lines = lines;
+        loading = false;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _posSub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasSync = lines.any((l) => l.time > Duration.zero);
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: Column(children: [
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(children: [
+              IconButton(
+                  icon: const Icon(Icons.keyboard_arrow_down_rounded, color: soft),
+                  onPressed: () => Navigator.pop(context)),
+              const Spacer(),
+              const Text('Текст', style: TextStyle(color: soft)),
+              const Spacer(),
+              const SizedBox(width: 48),
+            ]),
+          ),
+          Expanded(
+            child: loading
+                ? const Center(child: CircularProgressIndicator(color: Colors.white))
+                : LyricsView(lines: lines, position: pos, hasSync: hasSync),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+/* ---------- карточка трека ---------- */
 
 class TrackSheet extends StatefulWidget {
   final _HomeState home;
@@ -1988,13 +2660,6 @@ class _TrackSheetState extends State<TrackSheet> {
                 home.goToArtist(home.artistOf(id));
               }),
           ListTile(
-              leading: const Icon(Icons.download_rounded),
-              title: const Text('Скачать'),
-              onTap: () {
-                Navigator.pop(context);
-                home.downloadTrack(id);
-              }),
-          ListTile(
               leading: const Icon(Icons.copy_rounded),
               title: const Text('Копировать'),
               onTap: () {
@@ -2010,26 +2675,181 @@ class _TrackSheetState extends State<TrackSheet> {
   }
 }
 
-/* ================== ВИЗУАЛИЗАТОР ПРОГРЕССА ================== */
+/* ---------- редактор трека ---------- */
 
-class VizBar extends StatefulWidget {
-  const VizBar({
-    super.key,
-    required this.player,
-    required this.anim,
-    required this.type,
-    this.height = 64,
-  });
-  final AudioPlayer player;
-  final Animation<double> anim;
-  final String type;
-  final double height;
-
+class TrackEditor extends StatefulWidget {
+  final _HomeState home;
+  final String id;
+  const TrackEditor(this.home, this.id, {super.key});
   @override
-  State<VizBar> createState() => _VizBarState();
+  State<TrackEditor> createState() => _TrackEditorState();
 }
 
-class _VizBarState extends State<VizBar> {
+class _TrackEditorState extends State<TrackEditor> {
+  late TextEditingController titleCtrl;
+  late TextEditingController artistCtrl;
+  String mood = '';
+
+  @override
+  void initState() {
+    super.initState();
+    titleCtrl = TextEditingController(text: widget.home.titleOf(widget.id));
+    artistCtrl = TextEditingController(text: widget.home.artistOf(widget.id));
+    mood = widget.home.moodOf(widget.id);
+  }
+
+  @override
+  void dispose() {
+    titleCtrl.dispose();
+    artistCtrl.dispose();
+    super.dispose();
+  }
+
+  void save() {
+    widget.home.edits[widget.id] = {
+      'title': titleCtrl.text.trim(),
+      'artist': artistCtrl.text.trim(),
+      'mood': mood,
+    };
+    widget.home.save();
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final home = widget.home;
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('Редактировать трек',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 16),
+            TextField(
+              controller: titleCtrl,
+              decoration: InputDecoration(
+                  hintText: 'Название',
+                  filled: true,
+                  fillColor: card,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
+              onChanged: (_) => save(),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: artistCtrl,
+              decoration: InputDecoration(
+                  hintText: 'Артист',
+                  filled: true,
+                  fillColor: card,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
+              onChanged: (_) => save(),
+            ),
+            const SizedBox(height: 16),
+            const Text('Настроение', style: TextStyle(color: soft, fontSize: 13)),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              for (final m in moodLabels.entries)
+                ChoiceChip(
+                  label: Text(m.value),
+                  selected: mood == m.key,
+                  showCheckmark: false,
+                  selectedColor: Colors.white,
+                  backgroundColor: card,
+                  labelStyle: TextStyle(color: mood == m.key ? Colors.black : Colors.white),
+                  shape: const StadiumBorder(),
+                  onSelected: (_) {
+                    setState(() => mood = m.key);
+                    save();
+                  },
+                ),
+            ]),
+            const SizedBox(height: 20),
+            const Text('Обложка', style: TextStyle(color: soft, fontSize: 13)),
+            const SizedBox(height: 8),
+            Row(children: [
+              home.cover(widget.id, 72),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextButton.icon(
+                  onPressed: () async {
+                    await home.pickCover(widget.id);
+                    if (mounted) setState(() {});
+                  },
+                  icon: const Icon(Icons.image_rounded, size: 18),
+                  label: const Text('Выбрать из файлов'),
+                ),
+              ),
+            ]),
+            TextButton(
+              onPressed: () {
+                final f = home._customCoverFile(widget.id);
+                if (f.existsSync()) f.deleteSync();
+                if (mounted) setState(() {});
+                home.say('Обложка сброшена');
+              },
+              child: const Text('Сбросить обложку', style: TextStyle(color: soft)),
+            ),
+            const SizedBox(height: 16),
+            Center(
+              child: TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Готово', style: TextStyle(fontSize: 16)),
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+/* ---------- painter'ы / виджеты ---------- */
+
+class CatLogo extends CustomPainter {
+  static const _rows = [
+    '0000000000000000',
+    '0000001100110000',
+    '0000011001100000',
+    '0000010001000000',
+    '0001100000011000',
+    '0011111111111100',
+    '0011111111111100',
+    '0010110011001100',
+    '0011111111111100',
+    '0001111111111000',
+  ];
+
+  @override
+  void paint(Canvas c, Size s) {
+    final cell = s.width / 16;
+    final p = Paint()..color = Colors.white;
+    final oy = (s.height - _rows.length * cell) / 2;
+    for (var y = 0; y < _rows.length; y++) {
+      for (var x = 0; x < _rows[y].length; x++) {
+        if (_rows[y][x] == '1') {
+          c.drawRect(Rect.fromLTWH(x * cell, oy + y * cell, cell + 0.5, cell + 0.5), p);
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(CatLogo old) => false;
+}
+
+class SeekBar extends StatefulWidget {
+  const SeekBar(this.player, this.anim, {super.key});
+  final AudioPlayer player;
+  final Animation<double> anim;
+  @override
+  State<SeekBar> createState() => _SeekBarState();
+}
+
+class _SeekBarState extends State<SeekBar> {
   double? drag;
 
   @override
@@ -2043,7 +2863,8 @@ class _VizBarState extends State<VizBar> {
           final total = ds.data?.inMilliseconds ?? 0;
           final pos = ps.data?.inMilliseconds ?? 0;
           final at = drag ?? (total == 0 ? 0.0 : (pos / total).clamp(0.0, 1.0));
-          return LayoutBuilder(builder: (context, box) {
+
+          return LayoutBuilder(builder: (_, box) {
             void seek(double dx) {
               if (total == 0) return;
               final v = (dx / box.maxWidth).clamp(0.0, 1.0);
@@ -2053,28 +2874,24 @@ class _VizBarState extends State<VizBar> {
             return GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTapDown: (d) => seek(d.localPosition.dx),
-              onHorizontalDragStart: (d) {
-                setState(() =>
-                    drag = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0));
-              },
-              onHorizontalDragUpdate: (d) {
-                setState(() =>
-                    drag = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0));
-              },
-              onHorizontalDragEnd: (d) {
-                final v = drag ?? at;
-                seek(v * box.maxWidth);
+              onHorizontalDragStart: (d) =>
+                  setState(() => drag = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0)),
+              onHorizontalDragUpdate: (d) =>
+                  setState(() => drag = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0)),
+              onHorizontalDragEnd: (_) {
+                if (drag != null && total > 0) {
+                  player.seek(Duration(milliseconds: (drag! * total).round()));
+                }
                 setState(() => drag = null);
               },
               onHorizontalDragCancel: () => setState(() => drag = null),
               child: AnimatedBuilder(
                 animation: widget.anim,
                 builder: (_, __) => CustomPaint(
-                  size: Size(box.maxWidth, widget.height),
-                  painter: VizPainter(
-                    at: at,
-                    phase: player.playing ? widget.anim.value * 2 * pi : null,
-                    type: widget.type,
+                  size: Size(box.maxWidth, 44),
+                  painter: Wavy(
+                    at,
+                    player.playing && drag == null ? widget.anim.value * 60 * pi : null,
                   ),
                 ),
               ),
@@ -2084,197 +2901,6 @@ class _VizBarState extends State<VizBar> {
       ),
     );
   }
-}
-
-class VizPainter extends CustomPainter {
-  VizPainter({
-    required this.at,
-    required this.phase,
-    required this.type,
-  });
-  final double at;
-  final double? phase;
-  final String type;
-
-  @override
-  void paint(Canvas c, Size s) {
-    switch (type) {
-      case 'wave':
-        _wave(c, s);
-        break;
-      case 'bars':
-        _bars(c, s);
-        break;
-      case 'dots':
-        _dots(c, s);
-        break;
-      case 'lava':
-      default:
-        _lava(c, s);
-        break;
-    }
-  }
-
-  void _lava(Canvas c, Size s) {
-    const step = 6.0;
-    final t = phase ?? 0;
-    final playing = phase != null;
-    final aspect = s.width / s.height;
-
-    final blobs = <_Blob>[
-      _Blob(0.20, 0.30, 0.24, 1.0, 0.0),
-      _Blob(0.55, 0.55, 0.30, 1.3, 1.2),
-      _Blob(0.80, 0.25, 0.20, 0.9, 2.4),
-      _Blob(0.35, 0.80, 0.22, 1.1, 3.6),
-      _Blob(0.70, 0.75, 0.26, 1.0, 4.8),
-    ];
-
-    for (double y = step / 2; y < s.height; y += step) {
-      for (double x = step / 2; x < s.width; x += step) {
-        final u = x / s.width;
-        final v = y / s.height;
-
-        double field = 0;
-        for (final b in blobs) {
-          final bx = b.cx + (playing ? sin(t * b.speed + b.phase) * 0.14 : 0);
-          final by = b.cy + (playing ? cos(t * b.speed * 0.7 + b.phase) * 0.12 : 0);
-          final dx = (u - bx) * aspect;
-          final dy = v - by;
-          final d2 = dx * dx + dy * dy + 0.008;
-          field += (b.r * b.r) / d2;
-        }
-
-        // Прогресс — уровень жидкости снизу вверх
-        final level = 1.0 - at;
-        // Добавляем шум от метаболлов на границе
-        final wobble = playing ? sin(u * 12 + t * 2) * 0.06 : 0;
-        final filled = v >= (level + wobble);
-
-        double alpha;
-        double radius;
-        if (filled) {
-          // Яркая жидкость
-          final inner = min(field, 3.0);
-          alpha = (0.55 + inner * 0.14).clamp(0.0, 1.0);
-          radius = 1.3 + min(inner * 0.55, 1.9);
-        } else {
-          // Пузырьки / пары над жидкостью
-          final inner = min(field, 3.0);
-          alpha = (inner * 0.09).clamp(0.0, 0.30);
-          radius = 0.7 + min(inner * 0.35, 1.1);
-        }
-        if (alpha < 0.04) continue;
-        c.drawCircle(Offset(x, y), radius, Paint()..color = Colors.white.withValues(alpha: alpha));
-      }
-    }
-  }
-
-  void _wave(Canvas c, Size s) {
-    final mid = s.height / 2;
-    final x = s.width * at;
-    final line = Paint()
-      ..color = Colors.white
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = 4;
-    final rest = Paint()
-      ..color = const Color(0xFF3A3A3C)
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = 4;
-    final path = Path()..moveTo(0, mid);
-    for (var v = 0.0; v < x; v += 1.5) {
-      final p = phase;
-      final fade = min((x - v) / 12, (v + 6) / 12).clamp(0.0, 1.0);
-      path.lineTo(v, mid + (p == null ? 0 : 6 * fade * sin((v - p * 6) / 5)));
-    }
-    path.lineTo(x, mid);
-    c.drawPath(path, line);
-    c.drawLine(Offset(x, mid - 10), Offset(x, mid + 10), line);
-    if (x + 8 < s.width) c.drawLine(Offset(x + 8, mid), Offset(s.width, mid), rest);
-  }
-
-  void _bars(Canvas c, Size s) {
-    const count = 42;
-    final t = phase ?? 0;
-    final playing = phase != null;
-    final barW = s.width / count;
-    for (var i = 0; i < count; i++) {
-      final u = i / (count - 1);
-      double h;
-      if (playing) {
-        h = 0.3 +
-            sin(t * 3 + i * 0.4) * 0.25 +
-            sin(t * 5 + i * 0.9) * 0.2 +
-            sin(t * 2 + i * 0.15) * 0.15;
-      } else {
-        h = 0.25;
-      }
-      h = h.clamp(0.08, 1.0);
-      final barH = s.height * h;
-      final filled = u <= at;
-      final paint = Paint()
-        ..color = Colors.white.withValues(alpha: filled ? 0.95 : 0.25);
-      final rect = RRect.fromRectAndRadius(
-        Rect.fromLTWH(
-          i * barW + barW * 0.22,
-          s.height - barH,
-          barW * 0.56,
-          barH,
-        ),
-        const Radius.circular(2),
-      );
-      c.drawRRect(rect, paint);
-    }
-  }
-
-  void _dots(Canvas c, Size s) {
-    const step = 8.0;
-    for (double y = step / 2; y < s.height; y += step) {
-      for (double x = step / 2; x < s.width; x += step) {
-        final u = x / s.width;
-        final v = y / s.height;
-        final filled = v >= (1.0 - at);
-        final alpha = filled ? 0.9 : 0.18;
-        final r = filled ? 2.2 : 1.2;
-        c.drawCircle(Offset(x, y), r, Paint()..color = Colors.white.withValues(alpha: alpha));
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant VizPainter old) =>
-      old.at != at || old.phase != phase || old.type != type;
-}
-
-class _Blob {
-  final double cx, cy, r, speed, phase;
-  _Blob(this.cx, this.cy, this.r, this.speed, this.phase);
-}
-
-/* ================== PAINTERS / WIDGETS ================== */
-
-class Dots extends CustomPainter {
-  Dots(this.t);
-  final double t;
-  @override
-  void paint(Canvas c, Size s) {
-    for (var y = 8.0; y < s.height; y += 8) {
-      for (var x = 8.0; x < s.width; x += 8) {
-        final dx = (x - s.width / 2) / (s.width * .44),
-            dy = (y - s.height / 2) / (s.height * .45);
-        final wave = sin(x * .035 + t * 2 * pi) * sin(y * .045 - t * 2 * pi);
-        final f = 1 - sqrt(dx * dx + dy * dy) + wave * .2;
-        if (f > .06) {
-          c.drawCircle(Offset(x, y), 1 + f * 2.6,
-              Paint()..color = Colors.white.withValues(alpha: (.2 + f * .8).clamp(0, 1)));
-        }
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(Dots old) => old.t != t;
 }
 
 class Morph extends StatelessWidget {
@@ -2359,29 +2985,6 @@ class LinePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(LinePainter o) => o.name != name || o.color != color || o.fill != fill;
-}
-
-class Logo extends CustomPainter {
-  @override
-  void paint(Canvas c, Size s) {
-    c.drawRRect(RRect.fromRectAndRadius(Offset.zero & s, const Radius.circular(9)),
-        Paint()..color = Colors.white);
-    final p = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.4
-      ..strokeCap = StrokeCap.round;
-    for (final y in [11.0, 17.0, 23.0]) {
-      c.drawPath(
-          Path()
-            ..moveTo(7, y)
-            ..quadraticBezierTo(12, y - 4, 17, y)
-            ..quadraticBezierTo(22, y + 4, 27, y),
-          p);
-    }
-  }
-
-  @override
-  bool shouldRepaint(Logo old) => false;
 }
 
 class HalftoneDot extends CustomPainter {

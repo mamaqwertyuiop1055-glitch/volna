@@ -37,6 +37,12 @@ const moodTags = {
   'aggressive': ['phonk', 'rock', 'metal', 'hard', 'агресс'],
   'calm': ['calm', 'piano', 'relax', 'спокой', 'медитац'],
 };
+const vizLabels = {
+  'lava': 'Лава',
+  'wave': 'Волна',
+  'bars': 'Спектр',
+  'dots': 'Точки',
+};
 
 Future<void> main() async {
   await JustAudioBackground.init(
@@ -196,6 +202,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   Map<String, Map<String, String>> edits = {};
 
   String serverUrl = 'http://192.168.1.145:8000';
+  String viz = 'lava';
 
   String currentMood = '';
   List<String> playQueue = [];
@@ -249,6 +256,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     mood = Map<String, String>.from(s['mood'] ?? {});
     currentMood = s['currentMood'] ?? '';
     serverUrl = s['serverUrl'] ?? 'http://192.168.1.145:8000';
+    viz = s['viz'] ?? 'lava';
     taste = {};
     if (s['taste'] is Map) {
       (s['taste'] as Map).forEach((k, v) {
@@ -268,7 +276,6 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       onlineCache = {for (final e in yc.entries) e.key: OnlineTrack.fromJson(e.value)};
     } catch (_) {}
 
-    // Очистка старых треков от Deezer/Audius (проверяем, что id — YouTube-подобный)
     onlineCache.removeWhere((k, _) => !_ytIdRe.hasMatch(k));
     bool validId(String id) {
       if (!id.startsWith('on:')) return true;
@@ -313,6 +320,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       'currentMood': currentMood,
       'taste': taste,
       'serverUrl': serverUrl,
+      'viz': viz,
       'edits': edits,
     });
     saving = saving.then((_) => state.writeAsString(data)).then((_) {}).catchError((_) {});
@@ -626,6 +634,11 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
 
   void setTaste(String artist, int level) {
     setState(() => taste[artist] = level);
+    save();
+  }
+
+  void setViz(String v) {
+    setState(() => viz = v);
     save();
   }
 
@@ -1018,8 +1031,6 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
           onPressed: togglePlay,
           icon: Morph(player.playing, Colors.white)));
 
-  Widget seekBar() => SeekBar(player, anim);
-
   Widget nowCard() {
     final item = player.sequenceState?.currentSource?.tag;
     if (item is! MediaItem) return const SizedBox.shrink();
@@ -1038,7 +1049,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                     style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
                 Text(item.artist ?? '', maxLines: 1, style: const TextStyle(color: soft)),
               ])),
-          seekBar(),
+          const SizedBox(height: 8),
+          VizBar(player: player, anim: anim, type: viz, height: 72),
+          const SizedBox(height: 4),
           Wrap(alignment: WrapAlignment.center, children: [
             IconButton(
                 onPressed: () {
@@ -1077,9 +1090,35 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
     }
   }
 
-  Widget serverSettings() => Padding(
+  Widget settingsSection() => Padding(
       padding: const EdgeInsets.fromLTRB(16, 24, 16, 24),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Text('Визуализация', style: TextStyle(color: soft, fontSize: 15)),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          for (final e in vizLabels.entries)
+            ChoiceChip(
+              label: Text(e.value),
+              selected: viz == e.key,
+              showCheckmark: false,
+              selectedColor: Colors.white,
+              backgroundColor: pill,
+              labelStyle: TextStyle(color: viz == e.key ? Colors.black : Colors.white),
+              shape: const StadiumBorder(),
+              onSelected: (_) => setViz(e.key),
+            ),
+        ]),
+        const SizedBox(height: 6),
+        Text(
+            viz == 'lava'
+                ? 'Жидкость поднимается по мере проигрывания, пузыри переливаются.'
+                : viz == 'wave'
+                    ? 'Классическая бегущая волна.'
+                    : viz == 'bars'
+                        ? 'Столбики-спектр.'
+                        : 'Сетка точек, заполняется по прогрессу.',
+            style: const TextStyle(color: soft, fontSize: 12)),
+        const SizedBox(height: 24),
         const Text('Сервер', style: TextStyle(color: soft, fontSize: 15)),
         const SizedBox(height: 8),
         TextField(
@@ -1276,7 +1315,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
                 save();
               }),
         ),
-      serverSettings(),
+      settingsSection(),
     ];
   }
 
@@ -1533,7 +1572,6 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> {
   final subs = <StreamSubscription>[];
   final _drag = ValueNotifier<double>(0.0);
-  double? _seekDrag;
 
   @override
   void initState() {
@@ -1577,8 +1615,6 @@ class _PlayerPageState extends State<PlayerPage> {
     final hue = (home.titleOf(id).hashCode % 360).toDouble();
     final total = p.duration?.inMilliseconds ?? 0;
     final pos = p.position.inMilliseconds;
-    final at = total == 0 ? 0.0 : (pos / total).clamp(0.0, 1.0);
-    final shownPos = _seekDrag != null ? (_seekDrag! * total).round() : pos;
     final nextId =
         home.playIndex + 1 < home.playQueue.length ? home.playQueue[home.playIndex + 1] : null;
 
@@ -1697,38 +1733,15 @@ class _PlayerPageState extends State<PlayerPage> {
               const SizedBox(width: 8),
               Text(home.artistOf(id), style: const TextStyle(color: soft, fontSize: 15)),
             ]),
-            const SizedBox(height: 16),
+            const SizedBox(height: 14),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: SizedBox(
-                height: 44,
-                child: SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    trackHeight: 4,
-                    activeTrackColor: Colors.white,
-                    inactiveTrackColor: Colors.white24,
-                    thumbColor: Colors.white,
-                    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
-                    overlayShape: const RoundSliderOverlayShape(overlayRadius: 20),
-                  ),
-                  child: Slider(
-                    value: (_seekDrag ?? at).clamp(0.0, 1.0),
-                    onChanged: total == 0 ? null : (v) => setState(() => _seekDrag = v),
-                    onChangeEnd: total == 0
-                        ? null
-                        : (v) async {
-                            final ms = (v * total).round();
-                            setState(() => _seekDrag = null);
-                            await p.seek(Duration(milliseconds: ms));
-                          },
-                  ),
-                ),
-              ),
+              child: VizBar(player: p, anim: home.anim, type: home.viz, height: 76),
             ),
             Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 24),
                 child: Row(children: [
-                  Text(fmtTime(shownPos ~/ 1000), style: const TextStyle(color: soft, fontSize: 13)),
+                  Text(fmtTime(pos ~/ 1000), style: const TextStyle(color: soft, fontSize: 13)),
                   const Spacer(),
                   if (nextId != null)
                     GestureDetector(
@@ -1997,6 +2010,248 @@ class _TrackSheetState extends State<TrackSheet> {
   }
 }
 
+/* ================== ВИЗУАЛИЗАТОР ПРОГРЕССА ================== */
+
+class VizBar extends StatefulWidget {
+  const VizBar({
+    super.key,
+    required this.player,
+    required this.anim,
+    required this.type,
+    this.height = 64,
+  });
+  final AudioPlayer player;
+  final Animation<double> anim;
+  final String type;
+  final double height;
+
+  @override
+  State<VizBar> createState() => _VizBarState();
+}
+
+class _VizBarState extends State<VizBar> {
+  double? drag;
+
+  @override
+  Widget build(BuildContext context) {
+    final player = widget.player;
+    return StreamBuilder<Duration?>(
+      stream: player.durationStream,
+      builder: (_, ds) => StreamBuilder<Duration>(
+        stream: player.positionStream,
+        builder: (_, ps) {
+          final total = ds.data?.inMilliseconds ?? 0;
+          final pos = ps.data?.inMilliseconds ?? 0;
+          final at = drag ?? (total == 0 ? 0.0 : (pos / total).clamp(0.0, 1.0));
+          return LayoutBuilder(builder: (context, box) {
+            void seek(double dx) {
+              if (total == 0) return;
+              final v = (dx / box.maxWidth).clamp(0.0, 1.0);
+              player.seek(Duration(milliseconds: (v * total).round()));
+            }
+
+            return GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (d) => seek(d.localPosition.dx),
+              onHorizontalDragStart: (d) {
+                setState(() =>
+                    drag = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0));
+              },
+              onHorizontalDragUpdate: (d) {
+                setState(() =>
+                    drag = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0));
+              },
+              onHorizontalDragEnd: (d) {
+                final v = drag ?? at;
+                seek(v * box.maxWidth);
+                setState(() => drag = null);
+              },
+              onHorizontalDragCancel: () => setState(() => drag = null),
+              child: AnimatedBuilder(
+                animation: widget.anim,
+                builder: (_, __) => CustomPaint(
+                  size: Size(box.maxWidth, widget.height),
+                  painter: VizPainter(
+                    at: at,
+                    phase: player.playing ? widget.anim.value * 2 * pi : null,
+                    type: widget.type,
+                  ),
+                ),
+              ),
+            );
+          });
+        },
+      ),
+    );
+  }
+}
+
+class VizPainter extends CustomPainter {
+  VizPainter({
+    required this.at,
+    required this.phase,
+    required this.type,
+  });
+  final double at;
+  final double? phase;
+  final String type;
+
+  @override
+  void paint(Canvas c, Size s) {
+    switch (type) {
+      case 'wave':
+        _wave(c, s);
+        break;
+      case 'bars':
+        _bars(c, s);
+        break;
+      case 'dots':
+        _dots(c, s);
+        break;
+      case 'lava':
+      default:
+        _lava(c, s);
+        break;
+    }
+  }
+
+  void _lava(Canvas c, Size s) {
+    const step = 6.0;
+    final t = phase ?? 0;
+    final playing = phase != null;
+    final aspect = s.width / s.height;
+
+    final blobs = <_Blob>[
+      _Blob(0.20, 0.30, 0.24, 1.0, 0.0),
+      _Blob(0.55, 0.55, 0.30, 1.3, 1.2),
+      _Blob(0.80, 0.25, 0.20, 0.9, 2.4),
+      _Blob(0.35, 0.80, 0.22, 1.1, 3.6),
+      _Blob(0.70, 0.75, 0.26, 1.0, 4.8),
+    ];
+
+    for (double y = step / 2; y < s.height; y += step) {
+      for (double x = step / 2; x < s.width; x += step) {
+        final u = x / s.width;
+        final v = y / s.height;
+
+        double field = 0;
+        for (final b in blobs) {
+          final bx = b.cx + (playing ? sin(t * b.speed + b.phase) * 0.14 : 0);
+          final by = b.cy + (playing ? cos(t * b.speed * 0.7 + b.phase) * 0.12 : 0);
+          final dx = (u - bx) * aspect;
+          final dy = v - by;
+          final d2 = dx * dx + dy * dy + 0.008;
+          field += (b.r * b.r) / d2;
+        }
+
+        // Прогресс — уровень жидкости снизу вверх
+        final level = 1.0 - at;
+        // Добавляем шум от метаболлов на границе
+        final wobble = playing ? sin(u * 12 + t * 2) * 0.06 : 0;
+        final filled = v >= (level + wobble);
+
+        double alpha;
+        double radius;
+        if (filled) {
+          // Яркая жидкость
+          final inner = min(field, 3.0);
+          alpha = (0.55 + inner * 0.14).clamp(0.0, 1.0);
+          radius = 1.3 + min(inner * 0.55, 1.9);
+        } else {
+          // Пузырьки / пары над жидкостью
+          final inner = min(field, 3.0);
+          alpha = (inner * 0.09).clamp(0.0, 0.30);
+          radius = 0.7 + min(inner * 0.35, 1.1);
+        }
+        if (alpha < 0.04) continue;
+        c.drawCircle(Offset(x, y), radius, Paint()..color = Colors.white.withValues(alpha: alpha));
+      }
+    }
+  }
+
+  void _wave(Canvas c, Size s) {
+    final mid = s.height / 2;
+    final x = s.width * at;
+    final line = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = 4;
+    final rest = Paint()
+      ..color = const Color(0xFF3A3A3C)
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = 4;
+    final path = Path()..moveTo(0, mid);
+    for (var v = 0.0; v < x; v += 1.5) {
+      final p = phase;
+      final fade = min((x - v) / 12, (v + 6) / 12).clamp(0.0, 1.0);
+      path.lineTo(v, mid + (p == null ? 0 : 6 * fade * sin((v - p * 6) / 5)));
+    }
+    path.lineTo(x, mid);
+    c.drawPath(path, line);
+    c.drawLine(Offset(x, mid - 10), Offset(x, mid + 10), line);
+    if (x + 8 < s.width) c.drawLine(Offset(x + 8, mid), Offset(s.width, mid), rest);
+  }
+
+  void _bars(Canvas c, Size s) {
+    const count = 42;
+    final t = phase ?? 0;
+    final playing = phase != null;
+    final barW = s.width / count;
+    for (var i = 0; i < count; i++) {
+      final u = i / (count - 1);
+      double h;
+      if (playing) {
+        h = 0.3 +
+            sin(t * 3 + i * 0.4) * 0.25 +
+            sin(t * 5 + i * 0.9) * 0.2 +
+            sin(t * 2 + i * 0.15) * 0.15;
+      } else {
+        h = 0.25;
+      }
+      h = h.clamp(0.08, 1.0);
+      final barH = s.height * h;
+      final filled = u <= at;
+      final paint = Paint()
+        ..color = Colors.white.withValues(alpha: filled ? 0.95 : 0.25);
+      final rect = RRect.fromRectAndRadius(
+        Rect.fromLTWH(
+          i * barW + barW * 0.22,
+          s.height - barH,
+          barW * 0.56,
+          barH,
+        ),
+        const Radius.circular(2),
+      );
+      c.drawRRect(rect, paint);
+    }
+  }
+
+  void _dots(Canvas c, Size s) {
+    const step = 8.0;
+    for (double y = step / 2; y < s.height; y += step) {
+      for (double x = step / 2; x < s.width; x += step) {
+        final u = x / s.width;
+        final v = y / s.height;
+        final filled = v >= (1.0 - at);
+        final alpha = filled ? 0.9 : 0.18;
+        final r = filled ? 2.2 : 1.2;
+        c.drawCircle(Offset(x, y), r, Paint()..color = Colors.white.withValues(alpha: alpha));
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant VizPainter old) =>
+      old.at != at || old.phase != phase || old.type != type;
+}
+
+class _Blob {
+  final double cx, cy, r, speed, phase;
+  _Blob(this.cx, this.cy, this.r, this.speed, this.phase);
+}
+
 /* ================== PAINTERS / WIDGETS ================== */
 
 class Dots extends CustomPainter {
@@ -2020,95 +2275,6 @@ class Dots extends CustomPainter {
 
   @override
   bool shouldRepaint(Dots old) => old.t != t;
-}
-
-class Wavy extends CustomPainter {
-  Wavy(this.at, this.phase);
-  final double at;
-  final double? phase;
-  @override
-  void paint(Canvas c, Size s) {
-    final mid = s.height / 2, x = s.width * at;
-    final line = Paint()
-      ..color = Colors.white
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = 4;
-    final rest = Paint()
-      ..color = const Color(0xFF3A3A3C)
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = 4;
-    final path = Path()..moveTo(0, mid);
-    for (var v = 0.0; v < x; v += 1.5) {
-      final p = phase;
-      final fade = min((x - v) / 12, (v + 6) / 12).clamp(0.0, 1.0);
-      path.lineTo(v, mid + (p == null ? 0 : 6 * fade * sin((v - p) / 5)));
-    }
-    path.lineTo(x, mid);
-    c.drawPath(path, line);
-    c.drawLine(Offset(x, mid - 10), Offset(x, mid + 10), line);
-    if (x + 8 < s.width) c.drawLine(Offset(x + 8, mid), Offset(s.width, mid), rest);
-  }
-
-  @override
-  bool shouldRepaint(Wavy old) => true;
-}
-
-class SeekBar extends StatefulWidget {
-  const SeekBar(this.player, this.anim, {super.key});
-  final AudioPlayer player;
-  final Animation<double> anim;
-  @override
-  State<SeekBar> createState() => _SeekBarState();
-}
-
-class _SeekBarState extends State<SeekBar> {
-  double? drag;
-  @override
-  Widget build(BuildContext context) {
-    final player = widget.player;
-    return StreamBuilder<Duration?>(
-        stream: player.durationStream,
-        builder: (_, ds) => StreamBuilder<Duration>(
-            stream: player.positionStream,
-            builder: (_, ps) {
-              final total = ds.data?.inMilliseconds ?? 0;
-              final pos = ps.data?.inMilliseconds ?? 0;
-              final at = drag ?? (total == 0 ? 0.0 : (pos / total).clamp(0.0, 1.0));
-              return AnimatedBuilder(
-                  animation: widget.anim,
-                  builder: (_, __) => SizedBox(
-                      height: 44,
-                      child: Stack(fit: StackFit.expand, children: [
-                        IgnorePointer(
-                            child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 12),
-                                child: CustomPaint(
-                                    painter: Wavy(
-                                        at,
-                                        player.playing && drag == null
-                                            ? widget.anim.value * 60 * pi
-                                            : null)))),
-                        SliderTheme(
-                            data: const SliderThemeData(
-                                trackHeight: 44,
-                                activeTrackColor: Colors.transparent,
-                                inactiveTrackColor: Colors.transparent,
-                                thumbColor: Colors.transparent,
-                                overlayColor: Colors.transparent,
-                                thumbShape: RoundSliderThumbShape(enabledThumbRadius: 0),
-                                overlayShape: RoundSliderOverlayShape(overlayRadius: 0)),
-                            child: Slider(
-                                value: at,
-                                onChanged: total == 0 ? null : (v) => setState(() => drag = v),
-                                onChangeEnd: (v) async {
-                                  await player.seek(Duration(milliseconds: (v * total).round()));
-                                  if (mounted) setState(() => drag = null);
-                                })),
-                      ])));
-            }));
-  }
 }
 
 class Morph extends StatelessWidget {

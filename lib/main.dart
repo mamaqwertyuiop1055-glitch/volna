@@ -67,8 +67,6 @@ final _uuidRe = RegExp(r'^[0-9a-fA-F_\-]{12,}$');
 final _ytIdRe = RegExp(r'^[a-zA-Z0-9_-]{11}$');
 String _safe(String id) => id.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
 
-/* ---------- локальные метаданные ---------- */
-
 class TrackMeta {
   final String title, artist, album;
   final int duration;
@@ -164,8 +162,6 @@ Future<Map<String, TrackMeta>> readMetas(List<String> list) =>
       return out;
     });
 
-/* ---------- онлайн-трек ---------- */
-
 class OnlineTrack {
   final String id, title, artist, cover;
   final int durationSec;
@@ -180,8 +176,6 @@ class OnlineTrack {
         m['d'] as int? ?? 0,
       );
 }
-
-/* ---------- лирика ---------- */
 
 class LyricLine {
   final Duration time;
@@ -394,8 +388,6 @@ class _LyricsViewState extends State<LyricsView> {
   }
 }
 
-/* ---------- визуализация ---------- */
-
 class LavaDots extends CustomPainter {
   LavaDots({required this.t, this.playing = false});
   final double t;
@@ -481,103 +473,6 @@ class Wavy extends CustomPainter {
   bool shouldRepaint(Wavy old) => true;
 }
 
-class VizPainter extends CustomPainter {
-  VizPainter({required this.at, required this.phase, required this.type});
-  final double at;
-  final double? phase;
-  final String type;
-
-  @override
-  void paint(Canvas c, Size s) {
-    if (type == 'lava') {
-      _lava(c, s);
-    } else if (type == 'bars') {
-      _bars(c, s);
-    } else if (type == 'dots') {
-      _dots(c, s);
-    } else {
-      Wavy(at, phase != null ? phase! * 6 : null).paint(c, s);
-    }
-  }
-
-  void _lava(Canvas c, Size s) {
-    const step = 6.0;
-    final t = phase ?? 0;
-    final playing = phase != null;
-    final aspect = s.width / s.height;
-    final blobs = <_MetaBlob>[
-      _MetaBlob(0.15, 0.25, 0.30, 1.1, 0.0, 1, 0.0),
-      _MetaBlob(0.45, 0.45, 0.34, 1.4, 1.1, -1, 1.1),
-      _MetaBlob(0.75, 0.30, 0.26, 0.9, 2.2, 2, 2.2),
-      _MetaBlob(0.30, 0.75, 0.28, 1.2, 3.3, -2, 3.3),
-      _MetaBlob(0.65, 0.80, 0.30, 1.0, 4.4, 1, 4.4),
-    ];
-    for (double y = step / 2; y < s.height; y += step) {
-      for (double x = step / 2; x < s.width; x += step) {
-        final u = x / s.width, v = y / s.height;
-        double field = 0;
-        for (final b in blobs) {
-          final bx = b.cx + (playing ? sin(t * b.ax + b.phase) * 0.18 : 0);
-          final by = b.cy + (playing ? cos(t * b.ay * 0.8 + b.phase) * 0.15 : 0);
-          final dx = (u - bx) * aspect, dy = v - by;
-          field += (b.r * b.r) / (dx * dx + dy * dy + 0.004);
-        }
-        final level = 1.0 - at;
-        final wobble = playing ? sin(u * 14 + t * 2.5) * 0.07 : 0;
-        final filled = v >= (level + wobble);
-        final inner = min(field, 4.0);
-        final alpha = filled ? (0.65 + inner * 0.12).clamp(0.0, 1.0) : (inner * 0.07).clamp(0.0, 0.25);
-        final radius = filled ? 1.4 + min(inner * 0.5, 2.2) : 0.6 + min(inner * 0.3, 1.2);
-        if (alpha < 0.03) continue;
-        c.drawCircle(Offset(x, y), radius, Paint()..color = Colors.white.withValues(alpha: alpha));
-      }
-    }
-  }
-
-  void _bars(Canvas c, Size s) {
-    const count = 42;
-    final t = phase ?? 0;
-    final playing = phase != null;
-    final barW = s.width / count;
-    for (var i = 0; i < count; i++) {
-      final u = i / (count - 1);
-      double h;
-      if (playing) {
-        h = 0.3 + sin(t * 3 + i * 0.4) * 0.25 + sin(t * 5 + i * 0.9) * 0.2 + sin(t * 2 + i * 0.15) * 0.15;
-      } else {
-        h = 0.25;
-      }
-      h = h.clamp(0.08, 1.0);
-      final barH = s.height * h;
-      final filled = u <= at;
-      final paint = Paint()..color = Colors.white.withValues(alpha: filled ? 0.95 : 0.25);
-      c.drawRRect(
-          RRect.fromRectAndRadius(
-              Rect.fromLTWH(i * barW + barW * 0.22, s.height - barH, barW * 0.56, barH),
-              const Radius.circular(2)),
-          paint);
-    }
-  }
-
-  void _dots(Canvas c, Size s) {
-    const step = 8.0;
-    for (double y = step / 2; y < s.height; y += step) {
-      for (double x = step / 2; x < s.width; x += step) {
-        final v = y / s.height;
-        final filled = v >= (1.0 - at);
-        c.drawCircle(Offset(x, y), filled ? 2.2 : 1.2,
-            Paint()..color = Colors.white.withValues(alpha: filled ? 0.9 : 0.18));
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant VizPainter old) =>
-      old.at != at || old.phase != phase || old.type != type;
-}
-
-/* ---------- фон плеера ---------- */
-
 class PlayerBackdrop extends StatelessWidget {
   const PlayerBackdrop(
       {super.key, required this.art, required this.hue, this.lava = true, this.lavaT = 0});
@@ -622,13 +517,10 @@ class PlayerBackdrop extends StatelessWidget {
                   stops: const [0.0, 0.55, 1.0]))),
       if (lava)
         Opacity(
-            opacity: 0.15,
-            child: CustomPaint(painter: LavaDots(t: lavaT, playing: true))),
+            opacity: 0.15, child: CustomPaint(painter: LavaDots(t: lavaT, playing: true))),
     ]);
   }
 }
-
-/* ---------- Home ---------- */
 
 class Home extends StatefulWidget {
   const Home({super.key});
@@ -654,7 +546,7 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
   Map<String, int> taste = {};
   Map<String, Map<String, String>> edits = {};
 
-  String source = 'direct'; // direct | server | local
+  String source = 'direct';
   String serverUrl = 'http://192.168.1.145:8000';
   String viz = 'lava';
   bool warningsHidden = false;
@@ -769,9 +661,12 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
         }
       }
     }));
-    subs.add(player.errorStream.listen((e) {
-      if (e != null && mounted) say('Ошибка: ${e.message}');
-    }));
+    subs.add(player.playbackEventStream.listen(
+      (_) {},
+      onError: (Object e, StackTrace st) {
+        if (mounted) say('Ошибка: ${e is PlayerException ? e.message : e}');
+      },
+    ));
     listenTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (player.playing) {
         listenSeconds += 30;
@@ -929,8 +824,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
     );
   }
 
-  /* ---------- сеть ---------- */
-
   Future<dynamic> _httpJson(String url) async {
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
@@ -1035,14 +928,7 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
   }
 
   Future<Uri> directAudioUrl(String videoId) async {
-    final manifest = await yt.videos.streamsClient.getManifest(
-      VideoId(videoId),
-      ytClients: [
-        YoutubeApiClient.iosVr,
-        YoutubeApiClient.ios,
-        YoutubeApiClient.androidVr,
-      ],
-    );
+    final manifest = await yt.videos.streamsClient.getManifest(VideoId(videoId));
     final mp4 = manifest.audioOnly.where((a) => a.container == StreamContainer.mp4).toList();
     final pool = mp4.isNotEmpty ? mp4 : manifest.audioOnly.toList();
     if (pool.isEmpty) throw Exception('нет потока');
@@ -1084,8 +970,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
       ),
     );
   }
-
-  /* ---------- воспроизведение ---------- */
 
   Future<void> playList(List<String> ids, int index) async {
     waveActive = false;
@@ -1147,8 +1031,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
   }
 
   void toggleRepeat() => setState(() => repeat = !repeat);
-
-  /* ---------- волна ---------- */
 
   String _detectMood(String text) {
     final low = text.toLowerCase();
@@ -1275,8 +1157,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
     startWave();
   }
 
-  /* ---------- библиотека ---------- */
-
   Future<void> add() async {
     final res = await FilePicker.platform.pickFiles(
         allowMultiple: true, type: FileType.custom, allowedExtensions: exts);
@@ -1342,8 +1222,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
     }
   }
 
-  /* ---------- вкус ---------- */
-
   int tasteLevel(String artist) => taste[artist] ?? 1;
 
   double tasteWeight(String artist) {
@@ -1399,8 +1277,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
     }
     return null;
   }
-
-  /* ---------- меню / шторки ---------- */
 
   void openQueue() => showModalBottomSheet(
       context: context,
@@ -1474,8 +1350,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
       say('Не удалось: $e');
     }
   }
-
-  /* ---------- UI-куски ---------- */
 
   Widget row(List<String> list, int i) {
     final id = list[i];
@@ -1638,8 +1512,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
     );
   }
 
-  /* ---------- профиль и настройки (вкладка 4) ---------- */
-
   List<String> get achievements {
     final list = <String>[];
     final count = songs.length + likes.length + recent.length;
@@ -1675,7 +1547,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
                         style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)))),
             const SizedBox(width: 56),
           ])),
-      // профиль
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         child: Row(children: [
@@ -1701,7 +1572,8 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
                         decoration: const InputDecoration(hintText: 'Как тебя звать'),
                       ),
                       actions: [
-                        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
+                        TextButton(
+                            onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
                         TextButton(
                             onPressed: () => Navigator.pop(context, c.text.trim()),
                             child: const Text('Сохранить')),
@@ -1722,7 +1594,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
           ),
         ]),
       ),
-      // статистика
       Container(
           margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           padding: const EdgeInsets.all(16),
@@ -1734,7 +1605,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
             _stat('Лайков', '${likes.length}'),
             _stat('Настроение', currentMood.isEmpty ? '—' : moodLabels[currentMood]!),
           ])),
-      // достижения
       if (achievements.isNotEmpty) ...[
         const Padding(
             padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
@@ -1750,7 +1620,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
           ]),
         ),
       ],
-      // вкус
       if (artists.isNotEmpty) ...[
         const Padding(
             padding: EdgeInsets.fromLTRB(16, 20, 16, 8),
@@ -1764,7 +1633,8 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
                 ListTile(
                   dense: true,
                   leading: CustomPaint(size: const Size(24, 24), painter: HalftoneDot()),
-                  title: Text(e.key, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+                  title:
+                      Text(e.key, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
                   trailing: Text('${(e.value * 100).round()}%',
                       style: const TextStyle(color: Colors.white70, fontSize: 17)),
                 ),
@@ -1774,7 +1644,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
             child: Text('Оттенки вкуса', style: TextStyle(color: soft, fontSize: 15))),
         for (final e in artists) _tasteShade(e.key, e.value),
       ],
-      // не нравится
       const Padding(
           padding: EdgeInsets.fromLTRB(16, 20, 16, 8),
           child: Text('Не нравится', style: TextStyle(color: soft, fontSize: 15))),
@@ -1793,7 +1662,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
                 save();
               }),
         ),
-      // настройки
       const Padding(
           padding: EdgeInsets.fromLTRB(16, 20, 16, 8),
           child: Text('Настройки', style: TextStyle(color: soft, fontSize: 15))),
@@ -1862,8 +1730,7 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
           const SizedBox(height: 16),
           Row(children: [
             const Expanded(
-                child: Text('Предупреждения показывать',
-                    style: TextStyle(fontSize: 14))),
+                child: Text('Предупреждения показывать', style: TextStyle(fontSize: 14))),
             Switch(
               value: !warningsHidden,
               onChanged: (v) {
@@ -1873,7 +1740,7 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
             ),
           ]),
           const SizedBox(height: 8),
-          Text('Volna · версия 1.0.0', style: const TextStyle(color: soft, fontSize: 12)),
+          const Text('Volna · версия 1.0.0', style: TextStyle(color: soft, fontSize: 12)),
           const SizedBox(height: 24),
         ]),
       ),
@@ -1888,8 +1755,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
           Text(value, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
         ]),
       );
-
-  /* ---------- страницы ---------- */
 
   List<Widget> get page {
     if (tab == 0) {
@@ -2068,8 +1933,6 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
   }
 }
 
-/* ---------- онбординг ---------- */
-
 class Onboarding extends StatefulWidget {
   final ValueChanged<String> onDone;
   const Onboarding({super.key, required this.onDone});
@@ -2106,10 +1969,9 @@ class _OnboardingState extends State<Onboarding> {
               child: Text('Музыка без подписок', style: TextStyle(color: soft, fontSize: 15)),
             ),
             const SizedBox(height: 30),
-            const Text('Откуда брать музыку',
-                style: TextStyle(fontSize: 15, color: soft)),
+            const Text('Откуда брать музыку', style: TextStyle(fontSize: 15, color: soft)),
             const SizedBox(height: 10),
-            _option('direct', 'Прямой YouTube', 'Ничего вводить не надо, как в Mochy'),
+            _option('direct', 'Прямой YouTube', 'Ничего вводить не надо'),
             _option('server', 'Через свой ПК', 'Если YouTube блокирует — свой прокси'),
             _option('local', 'Только локально', 'Файлы + Audius, без интернета'),
             const Spacer(),
@@ -2141,7 +2003,8 @@ class _OnboardingState extends State<Onboarding> {
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
                 ),
                 onPressed: () => widget.onDone(selected),
-                child: const Text('Начать', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                child: const Text('Начать',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
               ),
             ),
           ]),
@@ -2172,8 +2035,7 @@ class _OnboardingState extends State<Onboarding> {
                         fontSize: 16,
                         fontWeight: FontWeight.w700,
                         color: on ? Colors.black : Colors.white)),
-                Text(sub,
-                    style: TextStyle(fontSize: 12, color: on ? Colors.black54 : soft)),
+                Text(sub, style: TextStyle(fontSize: 12, color: on ? Colors.black54 : soft)),
               ]),
             ),
           ]),
@@ -2182,8 +2044,6 @@ class _OnboardingState extends State<Onboarding> {
     );
   }
 }
-
-/* ---------- полный плеер ---------- */
 
 class PlayerPage extends StatefulWidget {
   final _HomeState home;
@@ -2421,10 +2281,7 @@ class _PlayerPageState extends State<PlayerPage> {
                             }),
                         IconButton(
                             icon: const Icon(Icons.download_rounded),
-                            onPressed: () {
-                              // скачивание доступно только через сервер/локально; для direct — позже
-                              home.say('Скачивание доступно через сервер');
-                            }),
+                            onPressed: () => home.say('Скачивание через сервер')),
                       ])),
                   Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -2441,7 +2298,8 @@ class _PlayerPageState extends State<PlayerPage> {
                                   MaterialPageRoute(
                                       builder: (_) => LyricsSheet(home: home, id: id)));
                             }),
-                        IconButton(icon: const Icon(Icons.tune_rounded), onPressed: home.sleepMenu),
+                        IconButton(
+                            icon: const Icon(Icons.tune_rounded), onPressed: home.sleepMenu),
                       ])),
                 ])),
             const SizedBox(height: 12),
@@ -2451,8 +2309,6 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 }
-
-/* ---------- лирика-шторка ---------- */
 
 class LyricsSheet extends StatefulWidget {
   final _HomeState home;
@@ -2525,8 +2381,6 @@ class _LyricsSheetState extends State<LyricsSheet> {
     );
   }
 }
-
-/* ---------- карточка трека ---------- */
 
 class TrackSheet extends StatefulWidget {
   final _HomeState home;
@@ -2675,8 +2529,6 @@ class _TrackSheetState extends State<TrackSheet> {
   }
 }
 
-/* ---------- редактор трека ---------- */
-
 class TrackEditor extends StatefulWidget {
   final _HomeState home;
   final String id;
@@ -2806,8 +2658,6 @@ class _TrackEditorState extends State<TrackEditor> {
     );
   }
 }
-
-/* ---------- painter'ы / виджеты ---------- */
 
 class CatLogo extends CustomPainter {
   static const _rows = [

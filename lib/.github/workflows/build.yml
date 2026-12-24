@@ -68,44 +68,52 @@ jobs:
           }
           EOF
 
-      # 3. Иконка «Волна»: белый квадрат + 3 чёрные волны
-      - name: Generate Volna icon
+      # 3. Иконка — пиксельный кот Volna
+      - name: Generate Volna cat icon
         run: |
           python3 -m pip install --quiet pillow
           python3 - << 'PY'
-          import os, re, math
+          import os, re
           from PIL import Image, ImageDraw
 
+          rows = [
+              "0000000000000000",
+              "0000001100110000",
+              "0000011001100000",
+              "0000010001000000",
+              "0001100000011000",
+              "0011111111111100",
+              "0011111111111100",
+              "0010110011001100",
+              "0011111111111100",
+              "0001111111111000",
+          ]
+
           W = 1024
-          img = Image.new("RGB", (W, W), "white")
+          img = Image.new("RGB", (W, W), "black")
           d = ImageDraw.Draw(img)
-          stroke = 86
-          amp = W * 0.062
-          for row in range(3):
-              cy = W * (0.32 + row * 0.18)
-              pts = []
-              for i in range(240):
-                  t = i / 239
-                  x = W * 0.19 + (W * 0.62) * t
-                  y = cy + math.sin(t * math.pi * 3 - math.pi / 2) * amp
-                  pts.append((x, y))
-              d.line(pts, fill="black", width=stroke, joint="curve")
-              r = stroke / 2
-              for p in (pts[0], pts[-1]):
-                  d.ellipse((p[0]-r, p[1]-r, p[0]+r, p[1]+r), fill="black")
+          cell = W // 16
+          oy = (W - len(rows) * cell) // 2
+          for y, row in enumerate(rows):
+              for x, ch in enumerate(row):
+                  if ch == '1':
+                      d.rectangle(
+                          [x * cell, oy + y * cell, (x + 1) * cell - 1, oy + (y + 1) * cell - 1],
+                          fill="white",
+                      )
 
           out_dir = "ios/Runner/Assets.xcassets/AppIcon.appiconset"
           pat = re.compile(r"Icon-App-(\d+(?:\.\d+)?)x\1@(\d)x\.png")
+          count = 0
           for name in os.listdir(out_dir):
               m = pat.match(name)
               if not m:
                   continue
               size = round(float(m.group(1)) * int(m.group(2)))
-              resized = img.resize((size, size), Image.LANCZOS)
-              resized.save(os.path.join(out_dir, name))
-
-          # главный 1024 тоже на всякий случай
+              img.resize((size, size), Image.LANCZOS).save(os.path.join(out_dir, name))
+              count += 1
           img.save(os.path.join(out_dir, "Icon-App-1024x1024@1x.png"))
+          print(f"generated {count} cat icons")
           PY
 
       # 4. Info.plist

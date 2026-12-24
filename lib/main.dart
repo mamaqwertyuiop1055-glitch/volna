@@ -1526,7 +1526,7 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
     return list;
   }
 
-  Widget profilePage() {
+  List<Widget> profilePage() {
     final artists = tasteArtists();
     final tracksCount = songs.length + recent.length + likes.length;
     final hours = (listenSeconds / 3600).toStringAsFixed(1);
